@@ -1,0 +1,770 @@
+"""
+Clean Core v3.2 (Test B) - Production-Hardened Standalone FYERS API v3 Algo Bot
+Asset      : NIFTY 50 Options (Signals on NSE:NIFTY50-INDEX 15m)
+Capital    : Rs 20,000 | Qty: 65 (1 Nifty Lot)
+Schedule   : Mon, Tue, Thu, Fri | 11:00 AM - 12:59 PM IST (Wed OFF)
+Safety     : Env-controlled Paper Mode default, hot token reload, persistent state,
+             strict Rs 95-185 budget guard, orderbook fill verification,
+             Market-sell exit fallback, -Rs 2,000 Hard Kill-Switch, 3:15 PM EOD Exit
+"""
+
+import json
+import logging
+import os
+import time
+from datetime import datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import pytz
+import requests
+from fyers_apiv3 import fyersModel
+
+# =====================================================================
+# 1. CONFIGURATION
+# =====================================================================
+LIVE_MODE = os.getenv("LIVE_MODE", "false").strip().lower() == "true"
+
+CLIENT_ID = os.getenv("FYERS_CLIENT_ID", "").strip()
+ENV_ACCESS_TOKEN = os.getenv("FYERS_ACCESS_TOKEN", "").strip()
+
+DATA_DIR = os.getenv("DATA_DIR", "/app/data")
+LOG_DIR = os.getenv("LOG_DIR", "/app/logs")
+TOKEN_PATH = os.path.join(DATA_DIR, "token.json")
+STATE_PATH = os.path.join(DATA_DIR, "bot_state.json")
+
+# Telegram Alerts
+ENABLE_TELEGRAM = True
+TELEGRAM_BOT_TOKEN = os.getenv("TG_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TG_CHAT_ID", "").strip()
+
+# Market & Capital Settings
+SPOT_SYMBOL = "NSE:NIFTY50-INDEX"
+LOT_SIZE = 65                     # 2026 Nifty 50 Lot Size
+LOTS = 1
+ORDER_QTY = LOT_SIZE * LOTS       # 65 Qty
+MIN_OPTION_PREMIUM = 95.0         # Strict Rs 20,000 capital premium floor
+MAX_OPTION_PREMIUM = 185.0        # Strict Rs 20,000 capital premium cap
+MAX_LOSS_RUPEES = 2000.0          # Daily / per-trade hard loss cap (-Rs 2,000)
+LIMIT_BUFFER_PTS = 2.5            # Market-Protection Limit Order buffer
+ORDER_FILL_TIMEOUT_SEC = 6.0      # Orderbook fill polling timeout
+
+# Strategy Parameters (Clean Core v3.2 - Test B Locked)
+ALLOWED_WEEKDAYS = {0, 1, 3, 4}   # 0=Mon, 1=Tue, 3=Thu, 4=Fri (2=Wed BLOCKED)
+ALLOWED_HOURS = {11, 12}          # 11:00-11:59 & 12:00-12:59 (Bar Open Hour)
+EOD_HOUR, EOD_MINUTE = 15, 15     # 3:15 PM IST mandatory Square-Off
+
+CE_SL_MULT, CE_TP_MULT = 1.4, 1.5
+PE_SL_MULT, PE_TP_MULT = 1.6, 2.2
+USE_CE_VWAP = True
+USE_PE_VWAP = False
+USE_BB_SQUEEZE = True
+MAX_BUY_RSI = 75.0
+MIN_SELL_RSI = 25.0
+
+IST = pytz.timezone("Asia/Kolkata")
+
+# =====================================================================
+# 2. LOGGING & TELEGRAM HELPER
+# =====================================================================
+os.makedirs(DATA_DIR, exist_ok=True)
+os.makedirs(LOG_DIR, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    handlers=[
+        logging.FileHandler(os.path.join(LOG_DIR, "clean_core_algo.log")),
+        logging.StreamHandler(),
+    ],
+)
+
+
+def is_placeholder(val: str) -> bool:
+    return (not val) or ("YOUR_" in val) or ("PASTE_" in val)
+
+
+def send_telegram(message: str, retries: int = 3):
+    if not ENABLE_TELEGRAM or is_placeholder(TELEGRAM_BOT_TOKEN) or is_placeholder(TELEGRAM_CHAT_ID):
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.post(url, json=payload, timeout=8)
+            if resp.status_code == 200:
+                return
+            logging.warning(f"Telegram HTTP {resp.status_code} (attempt {attempt}/{retries}): {resp.text}")
+        except Exception as exc:
+            logging.error(f"Telegram alert failed (attempt {attempt}/{retries}): {exc}")
+        if attempt < retries:
+            time.sleep(2)
+
+
+# =====================================================================
+# 3. ATOMIC STATE & HOT TOKEN RELOAD
+# =====================================================================
+def atomic_write_json(path: str, data: dict):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp_path = f"{path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, path)
+
+
+def read_json_safe(path: str) -> dict:
+    if not os.path.exists(path):
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except Exception as exc:
+        logging.error(f"Failed reading {path}: {exc}")
+        return {}
+
+
+def load_bot_state(today_str: str) -> dict:
+    saved = read_json_safe(STATE_PATH)
+    if saved.get("date") == today_str:
+        return {
+            "date": today_str,
+            "active_trade": saved.get("active_trade"),
+            "daily_locked": bool(saved.get("daily_locked", False)),
+            "last_checked_bar": saved.get("last_checked_bar"),
+        }
+    fresh = {
+        "date": today_str,
+        "active_trade": None,
+        "daily_locked": False,
+        "last_checked_bar": None,
+    }
+    atomic_write_json(STATE_PATH, fresh)
+    return fresh
+
+
+def save_bot_state(state: dict):
+    atomic_write_json(STATE_PATH, state)
+
+
+class TokenManager:
+    """Hot-reloads /app/data/token.json without restarting the container."""
+
+    def __init__(self):
+        self.client = None
+        self.loaded_token = None
+        self.loaded_date = None
+        self.bad_token = None
+        self.waiting_notified_date = None
+
+    def invalidate(self):
+        if self.loaded_token:
+            self.bad_token = self.loaded_token
+        self.client = None
+        self.loaded_token = None
+        self.loaded_date = None
+
+    def _read_candidate_token(self, today_str: str) -> str | None:
+        token_data = read_json_safe(TOKEN_PATH)
+        if token_data.get("date") == today_str:
+            tok = str(token_data.get("access_token", "")).strip()
+            if tok and tok != self.bad_token:
+                return tok
+        if not is_placeholder(ENV_ACCESS_TOKEN) and ENV_ACCESS_TOKEN != self.bad_token:
+            return ENV_ACCESS_TOKEN
+        return None
+
+    def ensure_valid_fyers_client(self, now_ist: datetime):
+        if is_placeholder(CLIENT_ID):
+            logging.error("FYERS_CLIENT_ID is missing or placeholder.")
+            return None
+
+        today_str = now_ist.strftime("%Y-%m-%d")
+        candidate = self._read_candidate_token(today_str)
+
+        if self.client is not None and self.loaded_date == today_str:
+            if candidate is None or candidate == self.loaded_token:
+                return self.client
+
+        if not candidate:
+            if (
+                self.waiting_notified_date != today_str
+                and now_ist.weekday() in ALLOWED_WEEKDAYS
+                and now_ist.hour >= 9
+            ):
+                logging.info(f"Waiting for today's FYERS token ({today_str}) in {TOKEN_PATH}...")
+                self.waiting_notified_date = today_str
+            return None
+
+        client = fyersModel.FyersModel(
+            client_id=CLIENT_ID,
+            is_async=False,
+            token=candidate,
+            log_path="",
+        )
+        try:
+            resp = client.get_profile()
+        except Exception as exc:
+            logging.error(f"FYERS profile check exception: {exc}")
+            return None
+
+        if resp.get("s") == "ok":
+            name = resp.get("data", {}).get("name", "Trader")
+            mode_lbl = "🔴 LIVE" if LIVE_MODE else "🟡 PAPER"
+            self.client = client
+            self.loaded_token = candidate
+            self.loaded_date = today_str
+            self.bad_token = None
+            logging.info(f"Connected to FYERS v3 as {name} ({mode_lbl})")
+            send_telegram(
+                f"✅ <b>Clean Core v3.2 Ready ({mode_lbl})</b>\n"
+                f"User: {name}\nQty: {ORDER_QTY} | Max Loss: ₹{MAX_LOSS_RUPEES:.0f}"
+            )
+            return self.client
+
+        logging.error(f"FYERS Auth Failed for candidate token: {resp}")
+        self.bad_token = candidate
+        send_telegram(f"❌ <b>FYERS Auth Failed!</b>\n{resp}\nPlease re-login via OAuth link.")
+        return None
+
+
+def is_auth_error(resp_or_err) -> bool:
+    if isinstance(resp_or_err, dict):
+        code = resp_or_err.get("code")
+        msg = str(resp_or_err).lower()
+        return code in (401, 403, -99, -15, -16, -17) or "token" in msg or "unauth" in msg
+    msg = str(resp_or_err).lower()
+    return "401" in msg or "403" in msg or "token" in msg or "unauth" in msg
+
+
+# =====================================================================
+# 4. MARKET DATA & PINE-EXACT INDICATOR ENGINE
+# =====================================================================
+def wilder_rma(series: pd.Series, length: int) -> pd.Series:
+    """TradingView Pine Script ta.rma() exact implementation."""
+    return series.ewm(alpha=1.0 / length, adjust=False).mean()
+
+
+def compute_rsi(close: pd.Series, length: int = 5) -> pd.Series:
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = wilder_rma(gain, length)
+    avg_loss = wilder_rma(loss, length)
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    return rsi.fillna(50.0)
+
+
+def compute_atr(df: pd.DataFrame, length: int = 14) -> pd.Series:
+    high_low = df["high"] - df["low"]
+    high_pc = (df["high"] - df["close"].shift(1)).abs()
+    low_pc = (df["low"] - df["close"].shift(1)).abs()
+    tr = pd.concat([high_low, high_pc, low_pc], axis=1).max(axis=1)
+    return wilder_rma(tr, length).clip(lower=0.0001)
+
+
+def compute_session_vwap(df: pd.DataFrame) -> pd.Series:
+    """Volume VWAP with automatic equal-weight intraday fallback for Spot Index."""
+    hlc3 = (df["high"] + df["low"] + df["close"]) / 3.0
+    dates = df["dt"].dt.date
+    if df["volume"].sum() > 0:
+        cum_pv = (hlc3 * df["volume"]).groupby(dates).cumsum()
+        cum_v = df["volume"].groupby(dates).cumsum().replace(0, np.nan)
+        return cum_pv / cum_v
+    return hlc3.groupby(dates).expanding().mean().reset_index(level=0, drop=True)
+
+
+def fetch_completed_15m_candles(fyers) -> pd.DataFrame:
+    """Fetches last 10 days of 15m Nifty Spot candles and strips any incomplete bar."""
+    now_ist = datetime.now(IST)
+    range_from = (now_ist - timedelta(days=10)).strftime("%Y-%m-%d")
+    range_to = now_ist.strftime("%Y-%m-%d")
+
+    payload = {
+        "symbol": SPOT_SYMBOL,
+        "resolution": "15",
+        "date_format": "1",
+        "range_from": range_from,
+        "range_to": range_to,
+        "cont_flag": "1",
+    }
+    resp = fyers.history(data=payload)
+    if resp.get("s") != "ok" or not resp.get("candles"):
+        raise RuntimeError(f"History API error: {resp}")
+
+    df = pd.DataFrame(resp["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
+    df["dt"] = pd.to_datetime(df["ts"], unit="s", utc=True).dt.tz_convert(IST)
+
+    # Keep only closed 15-minute candles (Zero-Repainting Guard)
+    completed_cutoff = now_ist - timedelta(minutes=15)
+    df = df[df["dt"] <= completed_cutoff].copy().reset_index(drop=True)
+    return df
+
+
+def evaluate_signal(df: pd.DataFrame):
+    """Exact Pine Script Clean Core v3.2 (Test B) signal evaluation on latest closed bar."""
+    if len(df) < 35:
+        return None
+
+    df["ema5"] = df["close"].ewm(span=5, adjust=False).mean()
+    df["ema15"] = df["close"].ewm(span=15, adjust=False).mean()
+    df["rsi5"] = compute_rsi(df["close"], 5)
+    df["atr14"] = compute_atr(df, 14)
+
+    # Bollinger Bands (20, 2.0) using TradingView population std (ddof=0)
+    df["bb_basis"] = df["close"].rolling(20).mean()
+    bb_std = df["close"].rolling(20).std(ddof=0)
+    df["bb_upper"] = df["bb_basis"] + (2.0 * bb_std)
+    df["bb_lower"] = df["bb_basis"] - (2.0 * bb_std)
+    df["bb_width"] = np.where(
+        df["bb_basis"] > 0, ((df["bb_upper"] - df["bb_lower"]) / df["bb_basis"]) * 100.0, 0.0
+    )
+    df["bb_width_avg"] = df["bb_width"].rolling(14).mean()
+    df["eff_vwap"] = compute_session_vwap(df)
+
+    curr = df.iloc[-1]
+    prev = df.iloc[-2]
+
+    # Time-Slot Check (Test B: Mon, Tue, Thu, Fri | Bar Open Hour 11 or 12)
+    bar_dt = curr["dt"]
+    if bar_dt.weekday() not in ALLOWED_WEEKDAYS or bar_dt.hour not in ALLOWED_HOURS:
+        return None
+
+    # Core Pillars
+    ema15_up = curr["ema15"] > prev["ema15"]
+    ema15_dn = curr["ema15"] < prev["ema15"]
+
+    trend_bull = (curr["ema5"] >= curr["ema15"]) and ema15_up and (curr["close"] > curr["bb_basis"]) and (curr["close"] > curr["ema15"])
+    trend_bear = (curr["ema5"] <= curr["ema15"]) and ema15_dn and (curr["close"] < curr["bb_basis"]) and (curr["close"] < curr["ema15"])
+
+    dipped_bull = (curr["low"] <= curr["ema5"]) or (prev["low"] <= prev["ema5"]) or (prev["close"] < prev["open"]) or (prev["rsi5"] < 55.0)
+    bounce_bull = (curr["close"] > curr["open"]) and (curr["close"] > curr["ema5"]) and (curr["close"] > prev["close"]) and (curr["rsi5"] > prev["rsi5"]) and (50.0 <= curr["rsi5"] <= MAX_BUY_RSI)
+
+    dipped_bear = (curr["high"] >= curr["ema5"]) or (prev["high"] >= prev["ema5"]) or (prev["close"] > prev["open"]) or (prev["rsi5"] > 45.0)
+    bounce_bear = (curr["close"] < curr["open"]) and (curr["close"] < curr["ema5"]) and (curr["close"] < prev["close"]) and (curr["rsi5"] < prev["rsi5"]) and (MIN_SELL_RSI <= curr["rsi5"] <= 50.0)
+
+    bb_avg = curr["bb_width_avg"] if pd.notna(curr["bb_width_avg"]) else curr["bb_width"]
+    bb_active = True if not USE_BB_SQUEEZE else ((curr["bb_width"] > prev["bb_width"]) or (curr["bb_width"] >= bb_avg * 0.85))
+    bb_bull_ok = bb_active and (curr["open"] < curr["bb_upper"]) and (curr["close"] < curr["bb_upper"] + (curr["atr14"] * 0.25))
+    bb_bear_ok = bb_active and (curr["open"] > curr["bb_lower"]) and (curr["close"] > curr["bb_lower"] - (curr["atr14"] * 0.25))
+
+    ce_vwap_ok = (not USE_CE_VWAP) or (curr["close"] > curr["eff_vwap"])
+    pe_vwap_ok = (not USE_PE_VWAP) or (curr["close"] < curr["eff_vwap"])
+
+    if trend_bull and dipped_bull and bounce_bull and bb_bull_ok and ce_vwap_ok:
+        return {
+            "side": "CE",
+            "bar_dt": bar_dt,
+            "spot_entry": float(curr["close"]),
+            "spot_sl": float(curr["close"] - curr["atr14"] * CE_SL_MULT),
+            "spot_tp": float(curr["close"] + curr["atr14"] * CE_TP_MULT),
+            "atr": float(curr["atr14"]),
+        }
+
+    if trend_bear and dipped_bear and bounce_bear and bb_bear_ok and pe_vwap_ok:
+        return {
+            "side": "PE",
+            "bar_dt": bar_dt,
+            "spot_entry": float(curr["close"]),
+            "spot_sl": float(curr["close"] + curr["atr14"] * PE_SL_MULT),
+            "spot_tp": float(curr["close"] - curr["atr14"] * PE_TP_MULT),
+            "atr": float(curr["atr14"]),
+        }
+
+    return None
+
+
+# =====================================================================
+# 5. SMART OPTION CHAIN SELECTOR (STRICT BUDGET GUARD + TUE ROLLOVER)
+# =====================================================================
+def select_option_contract(fyers, option_type: str, spot_price: float):
+    """
+    Uses FYERS Option Chain v3 API.
+    - Tuesday (Expiry Day): Automatically picks Next Week Expiry (expiryData[1])
+    - Mon/Thu/Fri: Picks Current Week Expiry (expiryData[0])
+    - Strictly enforces Rs 95 - Rs 185 premium cap; skips trade if none qualify.
+    """
+    now_ist = datetime.now(IST)
+    is_tuesday = (now_ist.weekday() == 1)
+
+    base_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 6, "timestamp": ""})
+    if base_resp.get("s") != "ok":
+        raise RuntimeError(f"Option Chain API error: {base_resp}")
+
+    expiries = base_resp["data"].get("expiryData", [])
+    chain = base_resp["data"].get("optionsChain", [])
+
+    if is_tuesday and len(expiries) >= 2:
+        next_exp_ts = str(expiries[1]["expiry"])
+        logging.info(f"Tuesday Expiry Protection: Switching to Next Week Expiry ({expiries[1]['date']})")
+        nw_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 6, "timestamp": next_exp_ts})
+        if nw_resp.get("s") == "ok":
+            chain = nw_resp["data"].get("optionsChain", [])
+
+    candidates = [
+        item for item in chain
+        if item.get("option_type") == option_type and float(item.get("ltp", 0)) > 0
+    ]
+    if not candidates:
+        raise RuntimeError(f"No {option_type} contracts found in Option Chain.")
+
+    budget_ok = [
+        c for c in candidates
+        if MIN_OPTION_PREMIUM <= float(c["ltp"]) <= MAX_OPTION_PREMIUM
+    ]
+    if not budget_ok:
+        avail = [(c.get("strike_price"), float(c.get("ltp", 0))) for c in candidates[:6]]
+        msg = (
+            f"⚠️ <b>Trade Skipped (Strict Budget Guard)</b>\n"
+            f"No {option_type} strike within ₹{MIN_OPTION_PREMIUM:.0f}-₹{MAX_OPTION_PREMIUM:.0f}.\n"
+            f"Sample quotes: {avail}"
+        )
+        logging.warning(f"Strict Budget Guard skipped {option_type}: no strike in {MIN_OPTION_PREMIUM}-{MAX_OPTION_PREMIUM}")
+        send_telegram(msg)
+        return None, None
+
+    chosen = min(budget_ok, key=lambda x: abs(float(x["strike_price"]) - spot_price))
+    return chosen["symbol"], float(chosen["ltp"])
+
+
+# =====================================================================
+# 6. ORDER EXECUTION, ORDERBOOK VERIFICATION & SAFE EXIT RETRY
+# =====================================================================
+def get_live_ltps(fyers, symbols: list) -> dict:
+    resp = fyers.quotes(data={"symbols": ",".join(symbols)})
+    if resp.get("s") != "ok":
+        raise RuntimeError(f"Quotes API error: {resp}")
+    return {item["n"]: float(item["v"]["lp"]) for item in resp.get("d", [])}
+
+
+def _find_order_in_book(fyers, order_id: str) -> dict | None:
+    try:
+        ob = fyers.orderbook()
+        if ob.get("s") == "ok":
+            for ord_item in ob.get("orderBook", []):
+                if str(ord_item.get("id")) == str(order_id):
+                    return ord_item
+    except Exception as exc:
+        logging.warning(f"Orderbook query error for {order_id}: {exc}")
+    return None
+
+
+def _poll_order_fill(fyers, order_id: str, timeout_sec: float = ORDER_FILL_TIMEOUT_SEC) -> tuple[str, float | None, str]:
+    """
+    Polls FYERS orderbook() for order_id fill.
+    Returns (state, fill_price, detail):
+      state in {"FILLED", "REJECTED", "PENDING"}
+    """
+    deadline = time.time() + timeout_sec
+    last_order = None
+    while time.time() <= deadline:
+        ord_item = _find_order_in_book(fyers, order_id)
+        if ord_item:
+            last_order = ord_item
+            status = ord_item.get("status")
+            if status == 2:  # Traded / Filled
+                traded_px = float(ord_item.get("tradedPrice") or ord_item.get("limitPrice") or 0.0)
+                return "FILLED", traded_px if traded_px > 0 else None, "Filled"
+            if status in (1, 5):  # 1=Cancelled, 5=Rejected
+                return "REJECTED", None, str(ord_item.get("message", f"Status {status}"))
+        time.sleep(1.0)
+
+    detail = str(last_order.get("message", "Timeout")) if last_order else "Not found in orderbook"
+    return "PENDING", None, detail
+
+
+def _cancel_and_recheck(fyers, order_id: str) -> tuple[bool, float | None]:
+    """Cancels an unfilled limit order and re-checks orderbook in case it filled right before cancel."""
+    try:
+        cancel_resp = fyers.cancel_order(data={"id": order_id})
+        logging.info(f"Cancel order {order_id} -> {cancel_resp}")
+    except Exception as exc:
+        logging.warning(f"Cancel exception for {order_id}: {exc}")
+
+    time.sleep(0.5)
+    ord_item = _find_order_in_book(fyers, order_id)
+    if ord_item and ord_item.get("status") == 2:
+        traded_px = float(ord_item.get("tradedPrice") or ord_item.get("limitPrice") or 0.0)
+        return True, traded_px if traded_px > 0 else None
+    return False, None
+
+
+def execute_verified_entry(fyers, symbol: str, qty: int, ref_ltp: float, tag: str) -> tuple[bool, float | None]:
+    """Places Limit BUY (LTP + 2.5) and verifies fill via orderbook up to 6s."""
+    limit_price = round(ref_ltp + LIMIT_BUFFER_PTS, 1)
+    if not LIVE_MODE:
+        logging.info(f"[PAPER ENTRY] BUY {qty} {symbol} @ ₹{ref_ltp:.2f} (LimitRef: ₹{limit_price:.2f}) [{tag}]")
+        return True, ref_ltp
+
+    payload = {
+        "symbol": symbol,
+        "qty": qty,
+        "type": 1,
+        "side": 1,
+        "productType": "INTRADAY",
+        "limitPrice": limit_price,
+        "stopPrice": 0,
+        "validity": "DAY",
+        "disclosedQty": 0,
+        "offlineOrder": False,
+        "orderTag": tag[:20],
+    }
+    resp = fyers.place_order(data=payload)
+    logging.info(f"[LIVE ENTRY ORDER] BUY {symbol} -> {resp}")
+    if resp.get("s") != "ok" or not resp.get("id"):
+        send_telegram(f"⚠️ <b>ENTRY ORDER REJECTED</b>\n{symbol}\n{resp}")
+        return False, None
+
+    order_id = str(resp["id"])
+    state, fill_px, detail = _poll_order_fill(fyers, order_id)
+    if state == "FILLED":
+        return True, fill_px or ref_ltp
+
+    if state == "PENDING":
+        was_filled, late_px = _cancel_and_recheck(fyers, order_id)
+        if was_filled:
+            return True, late_px or ref_ltp
+        msg = f"⚠️ <b>ENTRY UNFILLED (CANCELLED)</b>\n{symbol} @ Limit ₹{limit_price:.2f} ({detail})"
+        logging.warning(msg)
+        send_telegram(msg)
+        return False, None
+
+    msg = f"⚠️ <b>ENTRY REJECTED/CANCELLED</b>\n{symbol}: {detail}"
+    logging.warning(msg)
+    send_telegram(msg)
+    return False, None
+
+
+def execute_safe_exit(fyers, symbol: str, qty: int, ref_ltp: float, tag: str) -> tuple[bool, float | None]:
+    """
+    Tries Limit SELL (LTP - 2.5); if rejected or unfilled after 6s, immediately falls back
+    to Market SELL (type=2). Never drops position tracking unless exit is confirmed filled.
+    """
+    limit_price = round(max(0.05, ref_ltp - LIMIT_BUFFER_PTS), 1)
+    if not LIVE_MODE:
+        logging.info(f"[PAPER EXIT] SELL {qty} {symbol} @ ₹{ref_ltp:.2f} (LimitRef: ₹{limit_price:.2f}) [{tag}]")
+        return True, ref_ltp
+
+    # 1. Protected Limit Sell
+    limit_payload = {
+        "symbol": symbol,
+        "qty": qty,
+        "type": 1,
+        "side": -1,
+        "productType": "INTRADAY",
+        "limitPrice": limit_price,
+        "stopPrice": 0,
+        "validity": "DAY",
+        "disclosedQty": 0,
+        "offlineOrder": False,
+        "orderTag": tag[:20],
+    }
+    resp = fyers.place_order(data=limit_payload)
+    logging.info(f"[LIVE EXIT LIMIT] SELL {symbol} -> {resp}")
+
+    if resp.get("s") == "ok" and resp.get("id"):
+        order_id = str(resp["id"])
+        state, fill_px, detail = _poll_order_fill(fyers, order_id)
+        if state == "FILLED":
+            return True, fill_px or ref_ltp
+        if state == "PENDING":
+            was_filled, late_px = _cancel_and_recheck(fyers, order_id)
+            if was_filled:
+                return True, late_px or ref_ltp
+        logging.warning(f"Limit exit not filled ({state}: {detail}); escalating to MARKET SELL.")
+    else:
+        logging.warning(f"Limit exit placement failed ({resp}); escalating to MARKET SELL.")
+
+    # 2. Immediate Market Sell Fallback (type=2; never uses option SL-M)
+    mkt_payload = {
+        "symbol": symbol,
+        "qty": qty,
+        "type": 2,
+        "side": -1,
+        "productType": "INTRADAY",
+        "limitPrice": 0,
+        "stopPrice": 0,
+        "validity": "DAY",
+        "disclosedQty": 0,
+        "offlineOrder": False,
+        "orderTag": "CCV32_MKT_EXIT",
+    }
+    mkt_resp = fyers.place_order(data=mkt_payload)
+    logging.info(f"[LIVE EXIT MARKET] SELL {symbol} -> {mkt_resp}")
+
+    if mkt_resp.get("s") == "ok" and mkt_resp.get("id"):
+        mkt_id = str(mkt_resp["id"])
+        state, fill_px, detail = _poll_order_fill(fyers, mkt_id)
+        if state == "FILLED":
+            return True, fill_px or ref_ltp
+        logging.critical(f"Market exit order {mkt_id} not confirmed filled ({state}: {detail})!")
+
+    send_telegram(
+        f"🚨 <b>CRITICAL: EXIT FAILED FOR {symbol}</b>\n"
+        f"Limit & Market fallback unconfirmed. Keeping position tracked & retrying in 10s!\n"
+        f"Resp: {mkt_resp}"
+    )
+    return False, None
+
+
+# =====================================================================
+# 7. MAIN REAL-TIME EXECUTION & RISK MONITOR LOOP
+# =====================================================================
+def run_bot():
+    token_mgr = TokenManager()
+    now = datetime.now(IST)
+    current_day_str = now.strftime("%Y-%m-%d")
+    state = load_bot_state(current_day_str)
+
+    logging.info(
+        f"Clean Core v3.2 Booted | Mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
+        f"StateDate={state['date']} | ActiveTrade={bool(state['active_trade'])} | DailyLocked={state['daily_locked']}"
+    )
+
+    while True:
+        try:
+            now = datetime.now(IST)
+            today_str = now.strftime("%Y-%m-%d")
+
+            if today_str != state["date"]:
+                state = {
+                    "date": today_str,
+                    "active_trade": None,
+                    "daily_locked": False,
+                    "last_checked_bar": None,
+                }
+                save_bot_state(state)
+                logging.info(f"New trading day detected: {today_str}")
+
+            fyers = token_mgr.ensure_valid_fyers_client(now)
+            if fyers is None:
+                time.sleep(15)
+                continue
+
+            # Sleep outside market hours unless an active trade still needs monitoring
+            if state["active_trade"] is None and (
+                now.weekday() > 4 or now.hour < 9 or (now.hour == 15 and now.minute > 20) or now.hour > 15
+            ):
+                time.sleep(30)
+                continue
+
+            # ---------------------------------------------------------
+            # A. Active Trade Risk Monitor (Every 2s)
+            # ---------------------------------------------------------
+            active_trade = state["active_trade"]
+            if active_trade is not None:
+                ltps = get_live_ltps(fyers, [SPOT_SYMBOL, active_trade["opt_symbol"]])
+                spot_ltp = ltps[SPOT_SYMBOL]
+                opt_ltp = ltps[active_trade["opt_symbol"]]
+                unrealized_pnl = (opt_ltp - active_trade["opt_entry"]) * ORDER_QTY
+
+                exit_reason = None
+                if active_trade["side"] == "CE":
+                    if spot_ltp <= active_trade["spot_sl"]:
+                        exit_reason = "CE HARD SL 🛑"
+                    elif spot_ltp >= active_trade["spot_tp"]:
+                        exit_reason = "CE TARGET 🎯"
+                else:
+                    if spot_ltp >= active_trade["spot_sl"]:
+                        exit_reason = "PE HARD SL 🛑"
+                    elif spot_ltp <= active_trade["spot_tp"]:
+                        exit_reason = "PE TARGET 🎯"
+
+                if unrealized_pnl <= -MAX_LOSS_RUPEES:
+                    exit_reason = f"HARD CAP -₹{MAX_LOSS_RUPEES:.0f} 🚨"
+                elif (now.hour > EOD_HOUR) or (now.hour == EOD_HOUR and now.minute >= EOD_MINUTE):
+                    exit_reason = "3:15 PM EOD 🕒"
+
+                if exit_reason:
+                    exited, exit_px = execute_safe_exit(
+                        fyers, active_trade["opt_symbol"], ORDER_QTY, opt_ltp, "CCV32_EXIT"
+                    )
+                    if not exited:
+                        time.sleep(10)
+                        continue
+
+                    final_exit_px = exit_px if exit_px is not None else opt_ltp
+                    realized_pnl = (final_exit_px - active_trade["opt_entry"]) * ORDER_QTY
+                    net_est = realized_pnl - 70.0
+                    msg = (
+                        f"🏁 <b>EXIT: {exit_reason}</b>\n"
+                        f"Contract: <code>{active_trade['opt_symbol']}</code>\n"
+                        f"Opt: ₹{active_trade['opt_entry']:.2f} → ₹{final_exit_px:.2f}\n"
+                        f"Gross PnL: ₹{realized_pnl:+.0f} | Est Net: ₹{net_est:+.0f}"
+                    )
+                    logging.info(msg.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", ""))
+                    send_telegram(msg)
+
+                    if "SL" in exit_reason or "CAP" in exit_reason:
+                        state["daily_locked"] = True
+                        send_telegram("🔒 <b>Daily Kill-Switch Triggered:</b> No more trades today.")
+
+                    state["active_trade"] = None
+                    save_bot_state(state)
+
+                time.sleep(2)
+                continue
+
+            # ---------------------------------------------------------
+            # B. Entry Signal Check on 15m Bar Close
+            # ---------------------------------------------------------
+            if state["daily_locked"] or now.weekday() not in ALLOWED_WEEKDAYS:
+                time.sleep(30)
+                continue
+
+            if (11 <= now.hour <= 13) and (now.minute % 15 == 0) and (now.second >= 3):
+                df = fetch_completed_15m_candles(fyers)
+                latest_bar_dt = df.iloc[-1]["dt"]
+                latest_bar_iso = latest_bar_dt.isoformat()
+
+                if state["last_checked_bar"] != latest_bar_iso:
+                    state["last_checked_bar"] = latest_bar_iso
+                    signal = evaluate_signal(df)
+                    logging.info(
+                        f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | Signal: {signal['side'] if signal else 'NONE'}"
+                    )
+                    save_bot_state(state)
+
+                    if signal:
+                        opt_symbol, opt_ltp = select_option_contract(fyers, signal["side"], signal["spot_entry"])
+                        if opt_symbol and opt_ltp is not None:
+                            filled, entry_px = execute_verified_entry(
+                                fyers, opt_symbol, ORDER_QTY, opt_ltp, f"CCV32_{signal['side']}"
+                            )
+                            if filled and entry_px is not None:
+                                state["active_trade"] = {
+                                    "side": signal["side"],
+                                    "opt_symbol": opt_symbol,
+                                    "opt_entry": float(entry_px),
+                                    "spot_sl": signal["spot_sl"],
+                                    "spot_tp": signal["spot_tp"],
+                                }
+                                save_bot_state(state)
+                                msg = (
+                                    f"🚀 <b>BUY {signal['side']} EXECUTED ({'LIVE' if LIVE_MODE else 'PAPER'})</b>\n"
+                                    f"Contract: <code>{opt_symbol}</code> ({ORDER_QTY} Qty)\n"
+                                    f"Option Entry: ₹{entry_px:.2f}\n"
+                                    f"Spot Entry: {signal['spot_entry']:.1f} | ATR: {signal['atr']:.1f}\n"
+                                    f"Spot SL: {signal['spot_sl']:.1f} | Spot TP: {signal['spot_tp']:.1f}"
+                                )
+                                send_telegram(msg)
+                time.sleep(10)
+            else:
+                time.sleep(1)
+
+        except KeyboardInterrupt:
+            logging.info("Bot stopped manually by user.")
+            break
+        except Exception as err:
+            logging.exception(f"Loop error: {err}")
+            if is_auth_error(err):
+                token_mgr.invalidate()
+            send_telegram(f"⚠️ <b>Bot Error:</b> {err}")
+            time.sleep(10)
+
+
+if __name__ == "__main__":
+    run_bot()

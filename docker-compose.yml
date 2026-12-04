@@ -1,0 +1,38 @@
+services:
+  fyers-auth:
+    build: .
+    container_name: fyers_auth_service
+    command: ["uvicorn", "src.auth_server:app", "--host", "0.0.0.0", "--port", "8000"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:8050:8000"
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    mem_limit: 256m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "3"
+
+  clean-core-algo:
+    build: .
+    container_name: nifty_clean_core_v3
+    command: ["python", "src/clean_core_fyers_v3.py"]
+    depends_on:
+      - fyers-auth
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    mem_limit: 512m
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
