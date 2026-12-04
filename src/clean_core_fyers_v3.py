@@ -453,7 +453,7 @@ def evaluate_signal(df: pd.DataFrame) -> tuple[dict | None, dict | None]:
 # =====================================================================
 # 5. SMART OPTION CHAIN SELECTOR (STRICT BUDGET GUARD + TUE ROLLOVER)
 # =====================================================================
-def _fetch_option_chain_candidates(fyers, option_type: str, ref_date=None) -> list[dict]:
+def _fetch_full_option_chain(fyers, ref_date=None) -> list[dict]:
     """Fetches FYERS Option Chain v3 contracts applying Tuesday next-week expiry rollover."""
     check_date = ref_date or datetime.now(IST)
     is_tuesday = (check_date.weekday() == 1)
@@ -468,10 +468,17 @@ def _fetch_option_chain_candidates(fyers, option_type: str, ref_date=None) -> li
     if is_tuesday and len(expiries) >= 2:
         next_exp_ts = str(expiries[1]["expiry"])
         logging.info(f"Tuesday Expiry Protection: Switching to Next Week Expiry ({expiries[1]['date']})")
+        time.sleep(0.35)
         nw_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 10, "timestamp": next_exp_ts})
         if nw_resp.get("s") == "ok":
             chain = nw_resp["data"].get("optionsChain", [])
 
+    return chain
+
+
+def _fetch_option_chain_candidates(fyers, option_type: str, ref_date=None, chain_cache: list[dict] | None = None) -> list[dict]:
+    """Filters Option Chain v3 contracts for CE or PE with valid LTP."""
+    chain = chain_cache if chain_cache is not None else _fetch_full_option_chain(fyers, ref_date=ref_date)
     candidates = [
         item for item in chain
         if item.get("option_type") == option_type and float(item.get("ltp", 0)) > 0
@@ -510,7 +517,10 @@ def select_option_contract(fyers, option_type: str, spot_price: float):
 # =====================================================================
 # 6. ZERO-IMPACT DIAGNOSTIC SIGNAL AUDIT ENGINE (INDEX + OPTION)
 # =====================================================================
-def _track_spot_outcome(ind_df: pd.DataFrame, sig_idx: int, ev: dict) -> dict:
+AUDIT_API_SLEEP_SEC = 0.35
+
+
+def _track_spot_outcome(ind_df: pd.DataFrame, sig_idx: int, ev: dict, today_date) -> dict:
     """Scans subsequent 15m bars on the same trading date up to 15:15 IST."""
     bar_dt = ev["bar_dt"]
     sig_date = bar_dt.date()
@@ -529,39 +539,58 @@ def _track_spot_outcome(ind_df: pd.DataFrame, sig_idx: int, ev: dict) -> dict:
             "status": "⏳ PENDING (No subsequent closed bar yet)",
             "high": ev["spot_entry"],
             "low": ev["spot_entry"],
+            "exited": sig_date < today_date,
+            "exit_dt": bar_dt if sig_date < today_date else None,
         }
 
     post_high = float(same_day_after["high"].max())
     post_low = float(same_day_after["low"].min())
 
     for _, row in same_day_after.iterrows():
-        t_str = row["dt"].strftime("%H:%M IST")
+        bar_time = row["dt"]
+        t_str = bar_time.strftime("%H:%M IST")
         if side == "CE":
             if float(row["low"]) <= sl:
-                return {"status": f"🛑 HIT SL at {t_str}", "high": post_high, "low": post_low}
+                return {"status": f"🛑 HIT SL at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
             if float(row["high"]) >= tp:
-                return {"status": f"🎯 HIT TP at {t_str}", "high": post_high, "low": post_low}
+                return {"status": f"🎯 HIT TP at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
         else:
             if float(row["high"]) >= sl:
-                return {"status": f"🛑 HIT SL at {t_str}", "high": post_high, "low": post_low}
+                return {"status": f"🛑 HIT SL at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
             if float(row["low"]) <= tp:
-                return {"status": f"🎯 HIT TP at {t_str}", "high": post_high, "low": post_low}
+                return {"status": f"🎯 HIT TP at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
 
     last_bar_dt = same_day_after.iloc[-1]["dt"]
-    if last_bar_dt.hour == EOD_HOUR and last_bar_dt.minute >= EOD_MINUTE:
-        status = f"🕒 EOD 15:15 Close ({float(same_day_after.iloc[-1]['close']):.1f})"
-    else:
-        status = f"🔵 OPEN @ {last_bar_dt.strftime('%H:%M IST')} ({float(same_day_after.iloc[-1]['close']):.1f})"
-    return {"status": status, "high": post_high, "low": post_low}
+    last_close = float(same_day_after.iloc[-1]["close"])
+    if (last_bar_dt.hour == EOD_HOUR and last_bar_dt.minute >= EOD_MINUTE) or (sig_date < today_date):
+        return {
+            "status": f"🕒 EOD {last_bar_dt.strftime('%H:%M')} Close ({last_close:.1f})",
+            "high": post_high,
+            "low": post_low,
+            "exited": True,
+            "exit_dt": last_bar_dt,
+        }
+
+    return {
+        "status": f"🔵 OPEN @ {last_bar_dt.strftime('%H:%M IST')} ({last_close:.1f})",
+        "high": post_high,
+        "low": post_low,
+        "exited": False,
+        "exit_dt": None,
+    }
 
 
-def _select_audit_option_symbol(fyers, option_type: str, spot_entry: float) -> tuple[str | None, str]:
-    """Selects option symbol for audit: prefers Rs 95-185, falls back to closest ATM [AUDIT-ATM]."""
-    try:
-        candidates = _fetch_option_chain_candidates(fyers, option_type)
-    except Exception as exc:
-        logging.warning(f"Audit optionchain lookup failed: {exc}")
-        return None, f"Unavailable ({exc})"
+def _select_audit_option_symbol(chain_cache: list[dict] | None, chain_err: str | None, option_type: str, spot_entry: float) -> tuple[str | None, str]:
+    """Selects option symbol for audit from cached option chain: prefers Rs 95-185, falls back to [AUDIT-ATM]."""
+    if chain_err or chain_cache is None:
+        return None, f"Unavailable ({chain_err or 'No option chain'})"
+
+    candidates = [
+        item for item in chain_cache
+        if item.get("option_type") == option_type and float(item.get("ltp", 0)) > 0
+    ]
+    if not candidates:
+        return None, f"No {option_type} contracts found in Option Chain"
 
     budget_ok = [
         c for c in candidates
@@ -575,10 +604,13 @@ def _select_audit_option_symbol(fyers, option_type: str, spot_entry: float) -> t
     return chosen["symbol"], "AUDIT-ATM"
 
 
-def _track_option_setup(fyers, opt_symbol: str, bar_dt, today_date) -> dict:
-    """Fetches historical 15m option bars for the signal day and computes entry/SL/peak/current PnL."""
-    sig_date = bar_dt.date()
-    date_str = sig_date.strftime("%Y-%m-%d")
+def _fetch_audit_option_history(fyers, opt_symbol: str, date_str: str, hist_cache: dict) -> tuple[pd.DataFrame | None, str | None]:
+    """Fetches and caches 15m option bars by (opt_symbol, date_str) with pacing and error logging."""
+    cache_key = (opt_symbol, date_str)
+    if cache_key in hist_cache:
+        return hist_cache[cache_key]
+
+    time.sleep(AUDIT_API_SLEEP_SEC)
     payload = {
         "symbol": opt_symbol,
         "resolution": "15",
@@ -587,14 +619,31 @@ def _track_option_setup(fyers, opt_symbol: str, bar_dt, today_date) -> dict:
         "range_to": date_str,
         "cont_flag": "1",
     }
-    resp = fyers.history(data=payload)
+    try:
+        resp = fyers.history(data=payload)
+    except Exception as exc:
+        logging.warning(f"Option history exception for {opt_symbol} ({date_str}): {exc}")
+        result = (None, f"Option history exception for {opt_symbol} on {date_str}: {exc}")
+        hist_cache[cache_key] = result
+        return result
+
     if resp.get("s") != "ok" or not resp.get("candles"):
-        return {"error": f"No option history for {opt_symbol} on {date_str}"}
+        logging.warning(f"Option history API failed for {opt_symbol} ({date_str}): {resp}")
+        result = (None, f"No option history for {opt_symbol} on {date_str} | API={resp}")
+        hist_cache[cache_key] = result
+        return result
 
     odf = pd.DataFrame(resp["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
     odf["dt"] = pd.to_datetime(odf["ts"], unit="s", utc=True).dt.tz_convert(IST)
     odf = odf.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+    result = (odf, None)
+    hist_cache[cache_key] = result
+    return result
 
+
+def _compute_option_outcome(odf: pd.DataFrame, bar_dt, idx_res: dict, live_ltp: float | None) -> dict:
+    """Computes option entry, hard SL, bounded peak/low, and exit-bar or live PnL."""
+    sig_date = bar_dt.date()
     exact_bar = odf[odf["dt"] == bar_dt]
     if exact_bar.empty:
         return {"error": f"Signal bar {bar_dt.strftime('%Y-%m-%d %H:%M')} missing in option history"}
@@ -602,22 +651,36 @@ def _track_option_setup(fyers, opt_symbol: str, bar_dt, today_date) -> dict:
     opt_entry = float(exact_bar.iloc[0]["close"])
     hard_sl = max(0.05, opt_entry - (MAX_LOSS_RUPEES / ORDER_QTY))
 
-    after_df = odf[
-        (odf["dt"] > bar_dt)
-        & (odf["dt"].dt.date == sig_date)
-        & ((odf["dt"].dt.hour < EOD_HOUR) | ((odf["dt"].dt.hour == EOD_HOUR) & (odf["dt"].dt.minute <= EOD_MINUTE)))
-    ]
-    peak = float(after_df["high"].max()) if not after_df.empty else opt_entry
-    low = float(after_df["low"].min()) if not after_df.empty else opt_entry
+    exit_dt = idx_res.get("exit_dt")
+    exited = bool(idx_res.get("exited"))
 
-    curr_ltp = float(after_df.iloc[-1]["close"]) if not after_df.empty else opt_entry
-    if sig_date == today_date:
-        try:
-            q = get_live_ltps(fyers, [opt_symbol])
-            if opt_symbol in q and q[opt_symbol] > 0:
-                curr_ltp = q[opt_symbol]
-        except Exception:
-            pass
+    if exit_dt is not None:
+        bounded_df = odf[(odf["dt"] > bar_dt) & (odf["dt"] <= exit_dt) & (odf["dt"].dt.date == sig_date)]
+    else:
+        bounded_df = odf[
+            (odf["dt"] > bar_dt)
+            & (odf["dt"].dt.date == sig_date)
+            & ((odf["dt"].dt.hour < EOD_HOUR) | ((odf["dt"].dt.hour == EOD_HOUR) & (odf["dt"].dt.minute <= EOD_MINUTE)))
+        ]
+
+    peak = float(bounded_df["high"].max()) if not bounded_df.empty else opt_entry
+    low = float(bounded_df["low"].min()) if not bounded_df.empty else opt_entry
+
+    if exited:
+        exit_bar = odf[odf["dt"] == exit_dt] if exit_dt is not None else pd.DataFrame()
+        if not exit_bar.empty:
+            end_px = float(exit_bar.iloc[0]["close"])
+            end_label = f"Exit({exit_dt.strftime('%H:%M')})"
+        elif not bounded_df.empty:
+            end_px = float(bounded_df.iloc[-1]["close"])
+            end_label = f"Exit({bounded_df.iloc[-1]['dt'].strftime('%H:%M')})"
+        else:
+            end_px = opt_entry
+            end_label = f"Exit({bar_dt.strftime('%H:%M')})"
+    else:
+        fallback_px = float(bounded_df.iloc[-1]["close"]) if not bounded_df.empty else opt_entry
+        end_px = live_ltp if (live_ltp is not None and live_ltp > 0) else fallback_px
+        end_label = "Current LTP"
 
     return {
         "opt_entry": opt_entry,
@@ -625,8 +688,9 @@ def _track_option_setup(fyers, opt_symbol: str, bar_dt, today_date) -> dict:
         "peak": peak,
         "low": low,
         "peak_pnl": (peak - opt_entry) * ORDER_QTY,
-        "curr_ltp": curr_ltp,
-        "curr_pnl": (curr_ltp - opt_entry) * ORDER_QTY,
+        "end_label": end_label,
+        "end_px": end_px,
+        "end_pnl": (end_px - opt_entry) * ORDER_QTY,
     }
 
 
@@ -635,6 +699,7 @@ def audit_recent_signals(fyers, days: int = 1, send_tg: bool = False) -> list[st
     Read-only Signal Audit Engine.
     Scans completed 15m NIFTY candles from the last `days` trading day(s), falling back
     to the most recent signal in the last 5 trading days if zero occurred in window.
+    Caches optionchain() and option history() calls and batches live quotes() to avoid -360 rate limits.
     """
     days = max(1, int(days))
     lookback_cal_days = max(14, days * 3 + 10)
@@ -682,13 +747,52 @@ def audit_recent_signals(fyers, days: int = 1, send_tg: bool = False) -> list[st
     if fallback_used:
         lines.append(f"No signals in last {days} trading day(s); showing most recent signal in last 5 trading days:")
 
-    for num, (sig_idx, ev, _) in enumerate(signals_found, start=1):
+    # 1. Fetch option chain ONCE for the entire audit run
+    time.sleep(AUDIT_API_SLEEP_SEC)
+    chain_cache = None
+    chain_err = None
+    try:
+        chain_cache = _fetch_full_option_chain(fyers)
+    except Exception as exc:
+        chain_err = str(exc)
+        logging.warning(f"Audit optionchain lookup failed: {exc}")
+
+    # 2. First pass: compute Index outcomes, resolve option symbols, fetch cached option histories
+    opt_hist_cache: dict = {}
+    records = []
+    open_today_symbols = set()
+
+    for sig_idx, ev, _ in signals_found:
+        side = ev["raw_signal"]
+        bar_dt = ev["bar_dt"]
+        idx_res = _track_spot_outcome(ind_df, sig_idx, ev, today_date)
+        opt_symbol, tag = _select_audit_option_symbol(chain_cache, chain_err, side, ev["spot_entry"])
+
+        odf = None
+        hist_err = None
+        if opt_symbol:
+            odf, hist_err = _fetch_audit_option_history(fyers, opt_symbol, bar_dt.strftime("%Y-%m-%d"), opt_hist_cache)
+            if odf is not None and (not idx_res["exited"]) and (bar_dt.date() == today_date):
+                open_today_symbols.add(opt_symbol)
+
+        records.append((ev, idx_res, opt_symbol, tag, odf, hist_err))
+
+    # 3. Single batched quotes() call only for open intraday signals on today's date
+    live_quotes: dict = {}
+    if open_today_symbols:
+        time.sleep(AUDIT_API_SLEEP_SEC)
+        try:
+            live_quotes = get_live_ltps(fyers, sorted(open_today_symbols))
+        except Exception as exc:
+            logging.warning(f"Audit batched quotes failed: {exc}")
+
+    # 4. Format report lines
+    for num, (ev, idx_res, opt_symbol, tag, odf, hist_err) in enumerate(records, start=1):
         side = ev["raw_signal"]
         bar_dt = ev["bar_dt"]
         status_txt = "✅ IN-SLOT (Test-B)" if ev["in_time_slot"] else f"⏸️ {ev['slot_reason']}"
         sl_diff = ev["spot_sl"] - ev["spot_entry"]
         tp_diff = ev["spot_tp"] - ev["spot_entry"]
-        idx_res = _track_spot_outcome(ind_df, sig_idx, ev)
 
         lines.append(f"[{num}] {bar_dt.strftime('%Y-%m-%d %H:%M IST')} | SIDE: {side} | STATUS: {status_txt}")
         lines.append(
@@ -699,24 +803,26 @@ def audit_recent_signals(fyers, days: int = 1, send_tg: bool = False) -> list[st
             f"INDEX RESULT : {idx_res['status']} (High: {idx_res['high']:.1f}, Low: {idx_res['low']:.1f})"
         )
 
-        opt_symbol, tag = _select_audit_option_symbol(fyers, side, ev["spot_entry"])
         if not opt_symbol:
             lines.append(f"OPTION SETUP : {tag}")
         else:
-            opt_res = _track_option_setup(fyers, opt_symbol, bar_dt, today_date)
             tag_lbl = " [AUDIT-ATM]" if tag == "AUDIT-ATM" else ""
-            if "error" in opt_res:
-                lines.append(f"OPTION SETUP : {opt_symbol}{tag_lbl} | {opt_res['error']}")
+            if hist_err or odf is None:
+                lines.append(f"OPTION SETUP : {opt_symbol}{tag_lbl} | {hist_err}")
             else:
-                lines.append(
-                    f"OPTION SETUP : {opt_symbol}{tag_lbl} | BarClose Entry=₹{opt_res['opt_entry']:.2f} | "
-                    f"HardCap SL(-₹2k)=₹{opt_res['hard_sl']:.2f}"
-                )
-                lines.append(
-                    f"OPTION RESULT: Peak=₹{opt_res['peak']:.2f} (₹{opt_res['peak_pnl']:+,.0f}) | "
-                    f"Low=₹{opt_res['low']:.2f} | Current LTP=₹{opt_res['curr_ltp']:.2f} "
-                    f"(₹{opt_res['curr_pnl']:+,.0f} on {ORDER_QTY} Qty)"
-                )
+                opt_res = _compute_option_outcome(odf, bar_dt, idx_res, live_quotes.get(opt_symbol))
+                if "error" in opt_res:
+                    lines.append(f"OPTION SETUP : {opt_symbol}{tag_lbl} | {opt_res['error']}")
+                else:
+                    lines.append(
+                        f"OPTION SETUP : {opt_symbol}{tag_lbl} | BarClose Entry=₹{opt_res['opt_entry']:.2f} | "
+                        f"HardCap SL(-₹2k)=₹{opt_res['hard_sl']:.2f}"
+                    )
+                    lines.append(
+                        f"OPTION RESULT: Peak=₹{opt_res['peak']:.2f} (₹{opt_res['peak_pnl']:+,.0f}) | "
+                        f"Low=₹{opt_res['low']:.2f} | {opt_res['end_label']}=₹{opt_res['end_px']:.2f} "
+                        f"(₹{opt_res['end_pnl']:+,.0f} on {ORDER_QTY} Qty)"
+                    )
 
     lines.append("=========================================================================")
     for ln in lines:
