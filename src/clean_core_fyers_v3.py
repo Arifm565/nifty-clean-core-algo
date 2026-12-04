@@ -6,11 +6,14 @@ Schedule   : Mon, Tue, Thu, Fri | 11:00 AM - 12:59 PM IST (Wed OFF)
 Safety     : Env-controlled Paper Mode default, hot token reload, persistent state,
              strict Rs 95-185 budget guard, orderbook fill verification,
              Market-sell exit fallback, -Rs 2,000 Hard Kill-Switch, 3:15 PM EOD Exit
+Audit      : Zero-impact Index + Option signal audit on connect and via --audit CLI
 """
 
+import argparse
 import json
 import logging
 import os
+import sys
 import time
 from datetime import datetime, timedelta
 
@@ -64,20 +67,23 @@ MIN_SELL_RSI = 25.0
 
 IST = pytz.timezone("Asia/Kolkata")
 
+
 # =====================================================================
 # 2. LOGGING & TELEGRAM HELPER
 # =====================================================================
-os.makedirs(DATA_DIR, exist_ok=True)
-os.makedirs(LOG_DIR, exist_ok=True)
-
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(os.path.join(LOG_DIR, "clean_core_algo.log")),
-        logging.StreamHandler(),
-    ],
-)
+def setup_logging():
+    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(LOG_DIR, exist_ok=True)
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        logging.basicConfig(
+            level=logging.INFO,
+            format="%(asctime)s [%(levelname)s] %(message)s",
+            handlers=[
+                logging.FileHandler(os.path.join(LOG_DIR, "clean_core_algo.log")),
+                logging.StreamHandler(),
+            ],
+        )
 
 
 def is_placeholder(val: str) -> bool:
@@ -176,7 +182,7 @@ class TokenManager:
             return ENV_ACCESS_TOKEN
         return None
 
-    def ensure_valid_fyers_client(self, now_ist: datetime):
+    def ensure_valid_fyers_client(self, now_ist: datetime, notify_telegram: bool = True):
         if is_placeholder(CLIENT_ID):
             logging.error("FYERS_CLIENT_ID is missing or placeholder.")
             return None
@@ -218,15 +224,17 @@ class TokenManager:
             self.loaded_date = today_str
             self.bad_token = None
             logging.info(f"Connected to FYERS v3 as {name} ({mode_lbl})")
-            send_telegram(
-                f"✅ <b>Clean Core v3.2 Ready ({mode_lbl})</b>\n"
-                f"User: {name}\nQty: {ORDER_QTY} | Max Loss: ₹{MAX_LOSS_RUPEES:.0f}"
-            )
+            if notify_telegram:
+                send_telegram(
+                    f"✅ <b>Clean Core v3.2 Ready ({mode_lbl})</b>\n"
+                    f"User: {name}\nQty: {ORDER_QTY} | Max Loss: ₹{MAX_LOSS_RUPEES:.0f}"
+                )
             return self.client
 
         logging.error(f"FYERS Auth Failed for candidate token: {resp}")
         self.bad_token = candidate
-        send_telegram(f"❌ <b>FYERS Auth Failed!</b>\n{resp}\nPlease re-login via OAuth link.")
+        if notify_telegram:
+            send_telegram(f"❌ <b>FYERS Auth Failed!</b>\n{resp}\nPlease re-login via OAuth link.")
         return None
 
 
@@ -277,14 +285,14 @@ def compute_session_vwap(df: pd.DataFrame) -> pd.Series:
     return hlc3.groupby(dates).expanding().mean().reset_index(level=0, drop=True)
 
 
-def fetch_completed_15m_candles(fyers) -> pd.DataFrame:
-    """Fetches last 10 days of 15m Nifty Spot candles and strips any incomplete bar."""
+def fetch_completed_15m_candles(fyers, symbol: str = SPOT_SYMBOL, lookback_days: int = 10) -> pd.DataFrame:
+    """Fetches completed 15m candles from FYERS history() and strips any incomplete bar."""
     now_ist = datetime.now(IST)
-    range_from = (now_ist - timedelta(days=10)).strftime("%Y-%m-%d")
+    range_from = (now_ist - timedelta(days=lookback_days)).strftime("%Y-%m-%d")
     range_to = now_ist.strftime("%Y-%m-%d")
 
     payload = {
-        "symbol": SPOT_SYMBOL,
+        "symbol": symbol,
         "resolution": "15",
         "date_format": "1",
         "range_from": range_from,
@@ -293,10 +301,11 @@ def fetch_completed_15m_candles(fyers) -> pd.DataFrame:
     }
     resp = fyers.history(data=payload)
     if resp.get("s") != "ok" or not resp.get("candles"):
-        raise RuntimeError(f"History API error: {resp}")
+        raise RuntimeError(f"History API error for {symbol}: {resp}")
 
     df = pd.DataFrame(resp["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
     df["dt"] = pd.to_datetime(df["ts"], unit="s", utc=True).dt.tz_convert(IST)
+    df = df.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
 
     # Keep only closed 15-minute candles (Zero-Repainting Guard)
     completed_cutoff = now_ist - timedelta(minutes=15)
@@ -304,36 +313,69 @@ def fetch_completed_15m_candles(fyers) -> pd.DataFrame:
     return df
 
 
-def evaluate_signal(df: pd.DataFrame):
-    """Exact Pine Script Clean Core v3.2 (Test B) signal evaluation on latest closed bar."""
-    if len(df) < 35:
-        return None
-
-    df["ema5"] = df["close"].ewm(span=5, adjust=False).mean()
-    df["ema15"] = df["close"].ewm(span=15, adjust=False).mean()
-    df["rsi5"] = compute_rsi(df["close"], 5)
-    df["atr14"] = compute_atr(df, 14)
+def prepare_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    """Computes all Clean Core v3.2 indicators once across the full DataFrame."""
+    out = df.copy()
+    out["ema5"] = out["close"].ewm(span=5, adjust=False).mean()
+    out["ema15"] = out["close"].ewm(span=15, adjust=False).mean()
+    out["rsi5"] = compute_rsi(out["close"], 5)
+    out["atr14"] = compute_atr(out, 14)
 
     # Bollinger Bands (20, 2.0) using TradingView population std (ddof=0)
-    df["bb_basis"] = df["close"].rolling(20).mean()
-    bb_std = df["close"].rolling(20).std(ddof=0)
-    df["bb_upper"] = df["bb_basis"] + (2.0 * bb_std)
-    df["bb_lower"] = df["bb_basis"] - (2.0 * bb_std)
-    df["bb_width"] = np.where(
-        df["bb_basis"] > 0, ((df["bb_upper"] - df["bb_lower"]) / df["bb_basis"]) * 100.0, 0.0
+    out["bb_basis"] = out["close"].rolling(20).mean()
+    bb_std = out["close"].rolling(20).std(ddof=0)
+    out["bb_upper"] = out["bb_basis"] + (2.0 * bb_std)
+    out["bb_lower"] = out["bb_basis"] - (2.0 * bb_std)
+    out["bb_width"] = np.where(
+        out["bb_basis"] > 0, ((out["bb_upper"] - out["bb_lower"]) / out["bb_basis"]) * 100.0, 0.0
     )
-    df["bb_width_avg"] = df["bb_width"].rolling(14).mean()
-    df["eff_vwap"] = compute_session_vwap(df)
+    out["bb_width_avg"] = out["bb_width"].rolling(14).mean()
+    out["eff_vwap"] = compute_session_vwap(out)
+    return out
 
-    curr = df.iloc[-1]
-    prev = df.iloc[-2]
 
-    # Time-Slot Check (Test B: Mon, Tue, Thu, Fri | Bar Open Hour 11 or 12)
+def _describe_time_slot(bar_dt) -> tuple[bool, str]:
+    wd = bar_dt.weekday()
+    hr = bar_dt.hour
+    if wd == 2:
+        return False, "BLOCKED: Wed OFF"
+    if wd not in ALLOWED_WEEKDAYS:
+        return False, f"BLOCKED: {bar_dt.strftime('%a')} OFF"
+    if hr not in ALLOWED_HOURS:
+        return False, f"BLOCKED: Hour {hr:02d} outside 11-12"
+    return True, "OK"
+
+
+def evaluate_bar(df: pd.DataFrame, idx: int) -> dict:
+    """
+    Evaluates Clean Core v3.2 strategy conditions on bar `idx` separately from the
+    Test-B day/time filter so diagnostics can inspect out-of-slot signals as well.
+    """
+    curr = df.iloc[idx]
+    prev = df.iloc[idx - 1]
     bar_dt = curr["dt"]
-    if bar_dt.weekday() not in ALLOWED_WEEKDAYS or bar_dt.hour not in ALLOWED_HOURS:
-        return None
+    in_time_slot, slot_reason = _describe_time_slot(bar_dt)
 
-    # Core Pillars
+    base = {
+        "raw_signal": None,
+        "bar_dt": bar_dt,
+        "spot_entry": float(curr["close"]),
+        "spot_sl": None,
+        "spot_tp": None,
+        "atr": float(curr["atr14"]) if pd.notna(curr["atr14"]) else 0.0,
+        "rsi5": float(curr["rsi5"]) if pd.notna(curr["rsi5"]) else 50.0,
+        "ema5": float(curr["ema5"]) if pd.notna(curr["ema5"]) else float(curr["close"]),
+        "ema15": float(curr["ema15"]) if pd.notna(curr["ema15"]) else float(curr["close"]),
+        "vwap": float(curr["eff_vwap"]) if pd.notna(curr["eff_vwap"]) else float(curr["close"]),
+        "in_time_slot": in_time_slot,
+        "slot_reason": slot_reason,
+        "failed_checks": [],
+    }
+
+    if idx < 34 or pd.isna(curr["bb_basis"]) or pd.isna(curr["atr14"]):
+        base["failed_checks"] = ["warmup<35"]
+        return base
+
     ema15_up = curr["ema15"] > prev["ema15"]
     ema15_dn = curr["ema15"] < prev["ema15"]
 
@@ -354,43 +396,69 @@ def evaluate_signal(df: pd.DataFrame):
     ce_vwap_ok = (not USE_CE_VWAP) or (curr["close"] > curr["eff_vwap"])
     pe_vwap_ok = (not USE_PE_VWAP) or (curr["close"] < curr["eff_vwap"])
 
-    if trend_bull and dipped_bull and bounce_bull and bb_bull_ok and ce_vwap_ok:
-        return {
-            "side": "CE",
-            "bar_dt": bar_dt,
-            "spot_entry": float(curr["close"]),
-            "spot_sl": float(curr["close"] - curr["atr14"] * CE_SL_MULT),
-            "spot_tp": float(curr["close"] + curr["atr14"] * CE_TP_MULT),
-            "atr": float(curr["atr14"]),
-        }
+    bull_checks = {
+        "trend_bull": bool(trend_bull),
+        "dipped_bull": bool(dipped_bull),
+        "bounce_bull": bool(bounce_bull),
+        "bb_bull_ok": bool(bb_bull_ok),
+        "ce_vwap_ok": bool(ce_vwap_ok),
+    }
+    bear_checks = {
+        "trend_bear": bool(trend_bear),
+        "dipped_bear": bool(dipped_bear),
+        "bounce_bear": bool(bounce_bear),
+        "bb_bear_ok": bool(bb_bear_ok),
+        "pe_vwap_ok": bool(pe_vwap_ok),
+    }
 
-    if trend_bear and dipped_bear and bounce_bear and bb_bear_ok and pe_vwap_ok:
-        return {
-            "side": "PE",
-            "bar_dt": bar_dt,
-            "spot_entry": float(curr["close"]),
-            "spot_sl": float(curr["close"] + curr["atr14"] * PE_SL_MULT),
-            "spot_tp": float(curr["close"] - curr["atr14"] * PE_TP_MULT),
-            "atr": float(curr["atr14"]),
-        }
+    if all(bull_checks.values()):
+        base["raw_signal"] = "CE"
+        base["spot_sl"] = float(curr["close"] - curr["atr14"] * CE_SL_MULT)
+        base["spot_tp"] = float(curr["close"] + curr["atr14"] * CE_TP_MULT)
+        return base
 
-    return None
+    if all(bear_checks.values()):
+        base["raw_signal"] = "PE"
+        base["spot_sl"] = float(curr["close"] + curr["atr14"] * PE_SL_MULT)
+        base["spot_tp"] = float(curr["close"] - curr["atr14"] * PE_TP_MULT)
+        return base
+
+    # Report failures for the dominant EMA bias so single-line logs stay concise
+    active_checks = bull_checks if curr["ema5"] >= curr["ema15"] else bear_checks
+    base["failed_checks"] = [name for name, passed in active_checks.items() if not passed]
+    return base
+
+
+def evaluate_signal(df: pd.DataFrame) -> tuple[dict | None, dict | None]:
+    """
+    Runs Clean Core v3.2 (Test B) evaluation on the latest closed bar.
+    Returns (executable_signal_or_None, latest_bar_eval_or_None).
+    """
+    if len(df) < 35:
+        return None, None
+    ind_df = prepare_indicators(df)
+    ev = evaluate_bar(ind_df, len(ind_df) - 1)
+    if ev["raw_signal"] in ("CE", "PE") and ev["in_time_slot"]:
+        return {
+            "side": ev["raw_signal"],
+            "bar_dt": ev["bar_dt"],
+            "spot_entry": ev["spot_entry"],
+            "spot_sl": ev["spot_sl"],
+            "spot_tp": ev["spot_tp"],
+            "atr": ev["atr"],
+        }, ev
+    return None, ev
 
 
 # =====================================================================
 # 5. SMART OPTION CHAIN SELECTOR (STRICT BUDGET GUARD + TUE ROLLOVER)
 # =====================================================================
-def select_option_contract(fyers, option_type: str, spot_price: float):
-    """
-    Uses FYERS Option Chain v3 API.
-    - Tuesday (Expiry Day): Automatically picks Next Week Expiry (expiryData[1])
-    - Mon/Thu/Fri: Picks Current Week Expiry (expiryData[0])
-    - Strictly enforces Rs 95 - Rs 185 premium cap; skips trade if none qualify.
-    """
-    now_ist = datetime.now(IST)
-    is_tuesday = (now_ist.weekday() == 1)
+def _fetch_option_chain_candidates(fyers, option_type: str, ref_date=None) -> list[dict]:
+    """Fetches FYERS Option Chain v3 contracts applying Tuesday next-week expiry rollover."""
+    check_date = ref_date or datetime.now(IST)
+    is_tuesday = (check_date.weekday() == 1)
 
-    base_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 6, "timestamp": ""})
+    base_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 10, "timestamp": ""})
     if base_resp.get("s") != "ok":
         raise RuntimeError(f"Option Chain API error: {base_resp}")
 
@@ -400,7 +468,7 @@ def select_option_contract(fyers, option_type: str, spot_price: float):
     if is_tuesday and len(expiries) >= 2:
         next_exp_ts = str(expiries[1]["expiry"])
         logging.info(f"Tuesday Expiry Protection: Switching to Next Week Expiry ({expiries[1]['date']})")
-        nw_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 6, "timestamp": next_exp_ts})
+        nw_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 10, "timestamp": next_exp_ts})
         if nw_resp.get("s") == "ok":
             chain = nw_resp["data"].get("optionsChain", [])
 
@@ -410,6 +478,15 @@ def select_option_contract(fyers, option_type: str, spot_price: float):
     ]
     if not candidates:
         raise RuntimeError(f"No {option_type} contracts found in Option Chain.")
+    return candidates
+
+
+def select_option_contract(fyers, option_type: str, spot_price: float):
+    """
+    Live trade strike selector: strictly enforces Rs 95 - Rs 185 premium cap;
+    skips trade and alerts Telegram if none qualify.
+    """
+    candidates = _fetch_option_chain_candidates(fyers, option_type)
 
     budget_ok = [
         c for c in candidates
@@ -431,7 +508,231 @@ def select_option_contract(fyers, option_type: str, spot_price: float):
 
 
 # =====================================================================
-# 6. ORDER EXECUTION, ORDERBOOK VERIFICATION & SAFE EXIT RETRY
+# 6. ZERO-IMPACT DIAGNOSTIC SIGNAL AUDIT ENGINE (INDEX + OPTION)
+# =====================================================================
+def _track_spot_outcome(ind_df: pd.DataFrame, sig_idx: int, ev: dict) -> dict:
+    """Scans subsequent 15m bars on the same trading date up to 15:15 IST."""
+    bar_dt = ev["bar_dt"]
+    sig_date = bar_dt.date()
+    side = ev["raw_signal"]
+    sl = ev["spot_sl"]
+    tp = ev["spot_tp"]
+
+    same_day_after = ind_df[
+        (ind_df.index > sig_idx)
+        & (ind_df["dt"].dt.date == sig_date)
+        & ((ind_df["dt"].dt.hour < EOD_HOUR) | ((ind_df["dt"].dt.hour == EOD_HOUR) & (ind_df["dt"].dt.minute <= EOD_MINUTE)))
+    ]
+
+    if same_day_after.empty:
+        return {
+            "status": "⏳ PENDING (No subsequent closed bar yet)",
+            "high": ev["spot_entry"],
+            "low": ev["spot_entry"],
+        }
+
+    post_high = float(same_day_after["high"].max())
+    post_low = float(same_day_after["low"].min())
+
+    for _, row in same_day_after.iterrows():
+        t_str = row["dt"].strftime("%H:%M IST")
+        if side == "CE":
+            if float(row["low"]) <= sl:
+                return {"status": f"🛑 HIT SL at {t_str}", "high": post_high, "low": post_low}
+            if float(row["high"]) >= tp:
+                return {"status": f"🎯 HIT TP at {t_str}", "high": post_high, "low": post_low}
+        else:
+            if float(row["high"]) >= sl:
+                return {"status": f"🛑 HIT SL at {t_str}", "high": post_high, "low": post_low}
+            if float(row["low"]) <= tp:
+                return {"status": f"🎯 HIT TP at {t_str}", "high": post_high, "low": post_low}
+
+    last_bar_dt = same_day_after.iloc[-1]["dt"]
+    if last_bar_dt.hour == EOD_HOUR and last_bar_dt.minute >= EOD_MINUTE:
+        status = f"🕒 EOD 15:15 Close ({float(same_day_after.iloc[-1]['close']):.1f})"
+    else:
+        status = f"🔵 OPEN @ {last_bar_dt.strftime('%H:%M IST')} ({float(same_day_after.iloc[-1]['close']):.1f})"
+    return {"status": status, "high": post_high, "low": post_low}
+
+
+def _select_audit_option_symbol(fyers, option_type: str, spot_entry: float) -> tuple[str | None, str]:
+    """Selects option symbol for audit: prefers Rs 95-185, falls back to closest ATM [AUDIT-ATM]."""
+    try:
+        candidates = _fetch_option_chain_candidates(fyers, option_type)
+    except Exception as exc:
+        logging.warning(f"Audit optionchain lookup failed: {exc}")
+        return None, f"Unavailable ({exc})"
+
+    budget_ok = [
+        c for c in candidates
+        if MIN_OPTION_PREMIUM <= float(c["ltp"]) <= MAX_OPTION_PREMIUM
+    ]
+    if budget_ok:
+        chosen = min(budget_ok, key=lambda x: abs(float(x["strike_price"]) - spot_entry))
+        return chosen["symbol"], "BUDGET-MATCH"
+
+    chosen = min(candidates, key=lambda x: abs(float(x["strike_price"]) - spot_entry))
+    return chosen["symbol"], "AUDIT-ATM"
+
+
+def _track_option_setup(fyers, opt_symbol: str, bar_dt, today_date) -> dict:
+    """Fetches historical 15m option bars for the signal day and computes entry/SL/peak/current PnL."""
+    sig_date = bar_dt.date()
+    date_str = sig_date.strftime("%Y-%m-%d")
+    payload = {
+        "symbol": opt_symbol,
+        "resolution": "15",
+        "date_format": "1",
+        "range_from": date_str,
+        "range_to": date_str,
+        "cont_flag": "1",
+    }
+    resp = fyers.history(data=payload)
+    if resp.get("s") != "ok" or not resp.get("candles"):
+        return {"error": f"No option history for {opt_symbol} on {date_str}"}
+
+    odf = pd.DataFrame(resp["candles"], columns=["ts", "open", "high", "low", "close", "volume"])
+    odf["dt"] = pd.to_datetime(odf["ts"], unit="s", utc=True).dt.tz_convert(IST)
+    odf = odf.drop_duplicates(subset=["ts"]).sort_values("ts").reset_index(drop=True)
+
+    exact_bar = odf[odf["dt"] == bar_dt]
+    if exact_bar.empty:
+        return {"error": f"Signal bar {bar_dt.strftime('%Y-%m-%d %H:%M')} missing in option history"}
+
+    opt_entry = float(exact_bar.iloc[0]["close"])
+    hard_sl = max(0.05, opt_entry - (MAX_LOSS_RUPEES / ORDER_QTY))
+
+    after_df = odf[
+        (odf["dt"] > bar_dt)
+        & (odf["dt"].dt.date == sig_date)
+        & ((odf["dt"].dt.hour < EOD_HOUR) | ((odf["dt"].dt.hour == EOD_HOUR) & (odf["dt"].dt.minute <= EOD_MINUTE)))
+    ]
+    peak = float(after_df["high"].max()) if not after_df.empty else opt_entry
+    low = float(after_df["low"].min()) if not after_df.empty else opt_entry
+
+    curr_ltp = float(after_df.iloc[-1]["close"]) if not after_df.empty else opt_entry
+    if sig_date == today_date:
+        try:
+            q = get_live_ltps(fyers, [opt_symbol])
+            if opt_symbol in q and q[opt_symbol] > 0:
+                curr_ltp = q[opt_symbol]
+        except Exception:
+            pass
+
+    return {
+        "opt_entry": opt_entry,
+        "hard_sl": hard_sl,
+        "peak": peak,
+        "low": low,
+        "peak_pnl": (peak - opt_entry) * ORDER_QTY,
+        "curr_ltp": curr_ltp,
+        "curr_pnl": (curr_ltp - opt_entry) * ORDER_QTY,
+    }
+
+
+def audit_recent_signals(fyers, days: int = 1, send_tg: bool = False) -> list[str]:
+    """
+    Read-only Signal Audit Engine.
+    Scans completed 15m NIFTY candles from the last `days` trading day(s), falling back
+    to the most recent signal in the last 5 trading days if zero occurred in window.
+    """
+    days = max(1, int(days))
+    lookback_cal_days = max(14, days * 3 + 10)
+    raw_df = fetch_completed_15m_candles(fyers, SPOT_SYMBOL, lookback_days=lookback_cal_days)
+    if len(raw_df) < 35:
+        logging.warning("Audit skipped: fewer than 35 completed 15m candles available.")
+        return []
+
+    ind_df = prepare_indicators(raw_df)
+    unique_dates = sorted(ind_df["dt"].dt.date.unique())
+    target_dates = set(unique_dates[-days:]) if unique_dates else set()
+    today_date = datetime.now(IST).date()
+
+    signals_found = []
+    for idx in range(34, len(ind_df)):
+        bar_date = ind_df.iloc[idx]["dt"].date()
+        if bar_date not in target_dates:
+            continue
+        ev = evaluate_bar(ind_df, idx)
+        if ev["raw_signal"] in ("CE", "PE"):
+            signals_found.append((idx, ev, False))
+
+    fallback_used = False
+    if not signals_found and unique_dates:
+        fallback_dates = set(unique_dates[-5:])
+        for idx in range(len(ind_df) - 1, 33, -1):
+            bar_date = ind_df.iloc[idx]["dt"].date()
+            if bar_date not in fallback_dates:
+                continue
+            ev = evaluate_bar(ind_df, idx)
+            if ev["raw_signal"] in ("CE", "PE"):
+                signals_found.append((idx, ev, True))
+                fallback_used = True
+                break
+
+    header_date = today_date.strftime("%Y-%m-%d")
+    lines = [f"================ RECENT SIGNAL AUDIT ({header_date} | Last {days}d) ================"]
+    if not signals_found:
+        lines.append("No CE/PE signals detected in the last 5 trading days.")
+        lines.append("=========================================================================")
+        for ln in lines:
+            logging.info(ln)
+        return lines
+
+    if fallback_used:
+        lines.append(f"No signals in last {days} trading day(s); showing most recent signal in last 5 trading days:")
+
+    for num, (sig_idx, ev, _) in enumerate(signals_found, start=1):
+        side = ev["raw_signal"]
+        bar_dt = ev["bar_dt"]
+        status_txt = "✅ IN-SLOT (Test-B)" if ev["in_time_slot"] else f"⏸️ {ev['slot_reason']}"
+        sl_diff = ev["spot_sl"] - ev["spot_entry"]
+        tp_diff = ev["spot_tp"] - ev["spot_entry"]
+        idx_res = _track_spot_outcome(ind_df, sig_idx, ev)
+
+        lines.append(f"[{num}] {bar_dt.strftime('%Y-%m-%d %H:%M IST')} | SIDE: {side} | STATUS: {status_txt}")
+        lines.append(
+            f"INDEX SETUP  : Entry={ev['spot_entry']:.1f} | SL={ev['spot_sl']:.1f} ({sl_diff:+.1f}pt) | "
+            f"TP={ev['spot_tp']:.1f} ({tp_diff:+.1f}pt) | ATR={ev['atr']:.1f} | RSI5={ev['rsi5']:.1f}"
+        )
+        lines.append(
+            f"INDEX RESULT : {idx_res['status']} (High: {idx_res['high']:.1f}, Low: {idx_res['low']:.1f})"
+        )
+
+        opt_symbol, tag = _select_audit_option_symbol(fyers, side, ev["spot_entry"])
+        if not opt_symbol:
+            lines.append(f"OPTION SETUP : {tag}")
+        else:
+            opt_res = _track_option_setup(fyers, opt_symbol, bar_dt, today_date)
+            tag_lbl = " [AUDIT-ATM]" if tag == "AUDIT-ATM" else ""
+            if "error" in opt_res:
+                lines.append(f"OPTION SETUP : {opt_symbol}{tag_lbl} | {opt_res['error']}")
+            else:
+                lines.append(
+                    f"OPTION SETUP : {opt_symbol}{tag_lbl} | BarClose Entry=₹{opt_res['opt_entry']:.2f} | "
+                    f"HardCap SL(-₹2k)=₹{opt_res['hard_sl']:.2f}"
+                )
+                lines.append(
+                    f"OPTION RESULT: Peak=₹{opt_res['peak']:.2f} (₹{opt_res['peak_pnl']:+,.0f}) | "
+                    f"Low=₹{opt_res['low']:.2f} | Current LTP=₹{opt_res['curr_ltp']:.2f} "
+                    f"(₹{opt_res['curr_pnl']:+,.0f} on {ORDER_QTY} Qty)"
+                )
+
+    lines.append("=========================================================================")
+    for ln in lines:
+        logging.info(ln)
+
+    if send_tg:
+        tg_body = "\n".join(lines)
+        if len(tg_body) > 3800:
+            tg_body = tg_body[:3800] + "\n... (truncated)"
+        send_telegram(f"🔎 <b>Signal Audit</b>\n<pre>{tg_body}</pre>")
+
+    return lines
+
+
+# =====================================================================
+# 7. ORDER EXECUTION, ORDERBOOK VERIFICATION & SAFE EXIT RETRY
 # =====================================================================
 def get_live_ltps(fyers, symbols: list) -> dict:
     resp = fyers.quotes(data={"symbols": ",".join(symbols)})
@@ -611,13 +912,14 @@ def execute_safe_exit(fyers, symbol: str, qty: int, ref_ltp: float, tag: str) ->
 
 
 # =====================================================================
-# 7. MAIN REAL-TIME EXECUTION & RISK MONITOR LOOP
+# 8. MAIN REAL-TIME EXECUTION & RISK MONITOR LOOP
 # =====================================================================
 def run_bot():
     token_mgr = TokenManager()
     now = datetime.now(IST)
     current_day_str = now.strftime("%Y-%m-%d")
     state = load_bot_state(current_day_str)
+    audited_token = None
 
     logging.info(
         f"Clean Core v3.2 Booted | Mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
@@ -643,6 +945,14 @@ def run_bot():
             if fyers is None:
                 time.sleep(15)
                 continue
+
+            # Auto-run read-only signal audit once after connecting for the day
+            if token_mgr.loaded_token != audited_token:
+                audited_token = token_mgr.loaded_token
+                try:
+                    audit_recent_signals(fyers, days=1, send_tg=False)
+                except Exception as audit_err:
+                    logging.warning(f"Startup signal audit failed (non-fatal): {audit_err}")
 
             # Sleep outside market hours unless an active trade still needs monitoring
             if state["active_trade"] is None and (
@@ -722,10 +1032,21 @@ def run_bot():
 
                 if state["last_checked_bar"] != latest_bar_iso:
                     state["last_checked_bar"] = latest_bar_iso
-                    signal = evaluate_signal(df)
-                    logging.info(
-                        f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | Signal: {signal['side'] if signal else 'NONE'}"
-                    )
+                    signal, bar_ev = evaluate_signal(df)
+                    if bar_ev:
+                        raw_lbl = bar_ev["raw_signal"] or "NONE"
+                        if bar_ev["raw_signal"]:
+                            status_note = bar_ev["slot_reason"]
+                        else:
+                            status_note = f"Failed={bar_ev['failed_checks']}"
+                        logging.info(
+                            f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | "
+                            f"Close={bar_ev['spot_entry']:.1f} | EMA5={bar_ev['ema5']:.1f} | "
+                            f"EMA15={bar_ev['ema15']:.1f} | RSI5={bar_ev['rsi5']:.1f} | "
+                            f"VWAP={bar_ev['vwap']:.1f} | RawSignal={raw_lbl} ({status_note})"
+                        )
+                    else:
+                        logging.info(f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | Signal: NONE (Warmup)")
                     save_bot_state(state)
 
                     if signal:
@@ -766,5 +1087,28 @@ def run_bot():
             time.sleep(10)
 
 
+def run_cli_audit(days: int, send_tg: bool) -> int:
+    token_mgr = TokenManager()
+    now = datetime.now(IST)
+    fyers = token_mgr.ensure_valid_fyers_client(now, notify_telegram=False)
+    if fyers is None:
+        logging.error(f"Cannot run audit: no valid FYERS token for {now.strftime('%Y-%m-%d')} in {TOKEN_PATH}.")
+        return 1
+    audit_recent_signals(fyers, days=days, send_tg=send_tg)
+    return 0
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Clean Core v3.2 (Test B) FYERS Bot & Signal Audit")
+    parser.add_argument("--audit", action="store_true", help="Run read-only Index+Option signal audit and exit")
+    parser.add_argument("--days", type=int, default=1, help="Number of recent trading days to scan in --audit mode")
+    parser.add_argument("--telegram", action="store_true", help="Also send the --audit report to Telegram")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
+    setup_logging()
+    args = parse_args()
+    if args.audit:
+        sys.exit(run_cli_audit(days=args.days, send_tg=args.telegram))
     run_bot()
