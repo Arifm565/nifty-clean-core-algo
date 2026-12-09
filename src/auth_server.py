@@ -1,6 +1,6 @@
 """
 FYERS API v3 1-Click OAuth 2.0 Service (SEBI 2026 Compliant)
-- Sends daily 10:45 AM IST Telegram login link on Mon/Tue/Thu/Fri if today's token is missing
+- Sends daily 09:00 AM IST Telegram login link Mon-Fri if today's token is missing
 - /login redirects to official FYERS OAuth page
 - /fyers/callback exchanges auth_code for access_token and writes /app/data/token.json atomically
 - /health exposes service and daily token readiness
@@ -33,9 +33,9 @@ DATA_DIR = os.getenv("DATA_DIR", "/app/data")
 LOG_DIR = os.getenv("LOG_DIR", "/app/logs")
 TOKEN_PATH = os.path.join(DATA_DIR, "token.json")
 
-ALLOWED_WEEKDAYS = {0, 1, 3, 4}  # Mon, Tue, Thu, Fri (Wed OFF)
-REMINDER_HOUR = 10
-REMINDER_MINUTE = 45
+ALLOWED_WEEKDAYS = {0, 1, 2, 3, 4}  # Mon-Fri (all trading days including Wednesday)
+REMINDER_HOUR = 9
+REMINDER_MINUTE = 0
 
 os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(LOG_DIR, exist_ok=True)
@@ -140,9 +140,9 @@ def build_fyers_session() -> fyersModel.SessionModel:
 
 
 async def reminder_loop():
-    """Sends a 1-Click Login link to Telegram at 10:45 AM IST on Mon/Tue/Thu/Fri if token is missing."""
+    """Sends a 1-Click Login link to Telegram at 09:00 AM IST Mon-Fri if token is missing."""
     last_reminded_date = None
-    logger.info("10:45 AM IST OAuth reminder loop started.")
+    logger.info("09:00 AM IST OAuth reminder loop started.")
 
     while True:
         try:
@@ -152,7 +152,7 @@ async def reminder_loop():
             if (
                 current.weekday() in ALLOWED_WEEKDAYS
                 and (current.hour, current.minute) >= (REMINDER_HOUR, REMINDER_MINUTE)
-                and current.hour < 13
+                and current.hour < 15
                 and last_reminded_date != today_str
             ):
                 if not is_today_token_ready():
@@ -160,13 +160,13 @@ async def reminder_loop():
                     msg = (
                         "🔐 <b>Clean Core v3.2 — Daily FYERS Login Required</b>\n"
                         f"Date: <code>{today_str}</code>\n"
-                        f"Tap to authenticate before 11:00 AM IST:\n"
+                        f"Tap to authenticate before 09:15 AM IST:\n"
                         f"<a href=\"{login_url}\">👉 1-Click FYERS Login</a>\n"
                         f"<code>{login_url}</code>"
                     )
                     sent = await asyncio.to_thread(send_telegram, msg)
                     if sent:
-                        logger.info(f"Sent 10:45 AM IST login reminder for {today_str}")
+                        logger.info(f"Sent 09:00 AM IST login reminder for {today_str}")
                     last_reminded_date = today_str
                 else:
                     last_reminded_date = today_str

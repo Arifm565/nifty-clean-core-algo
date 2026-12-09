@@ -27,6 +27,7 @@ from fyers_apiv3 import fyersModel
 # 1. CONFIGURATION
 # =====================================================================
 LIVE_MODE = os.getenv("LIVE_MODE", "false").strip().lower() == "true"
+BROADCAST_ALL_SIGNALS = os.getenv("BROADCAST_ALL_SIGNALS", "true").strip().lower() == "true"
 
 CLIENT_ID = os.getenv("FYERS_CLIENT_ID", "").strip()
 ENV_ACCESS_TOKEN = os.getenv("FYERS_ACCESS_TOKEN", "").strip()
@@ -140,12 +141,14 @@ def load_bot_state(today_str: str) -> dict:
             "active_trade": saved.get("active_trade"),
             "daily_locked": bool(saved.get("daily_locked", False)),
             "last_checked_bar": saved.get("last_checked_bar"),
+            "last_journal_bar": saved.get("last_journal_bar"),
         }
     fresh = {
         "date": today_str,
         "active_trade": None,
         "daily_locked": False,
         "last_checked_bar": None,
+        "last_journal_bar": None,
     }
     atomic_write_json(STATE_PATH, fresh)
     return fresh
@@ -512,6 +515,94 @@ def select_option_contract(fyers, option_type: str, spot_price: float):
 
     chosen = min(budget_ok, key=lambda x: abs(float(x["strike_price"]) - spot_price))
     return chosen["symbol"], float(chosen["ltp"])
+
+
+def select_option_for_journal(fyers, option_type: str, spot_price: float) -> tuple[str | None, float | None, bool]:
+    """
+    Option selector for All-Signal Journal Mode:
+    Prefers strikes in Rs 95-185 budget; falls back to nearest ATM strike (in_budget=False)
+    for display only without triggering live-trade skip alerts.
+    """
+    candidates = _fetch_option_chain_candidates(fyers, option_type)
+    budget_ok = [
+        c for c in candidates
+        if MIN_OPTION_PREMIUM <= float(c["ltp"]) <= MAX_OPTION_PREMIUM
+    ]
+    if budget_ok:
+        chosen = min(budget_ok, key=lambda x: abs(float(x["strike_price"]) - spot_price))
+        return chosen["symbol"], float(chosen["ltp"]), True
+
+    chosen = min(candidates, key=lambda x: abs(float(x["strike_price"]) - spot_price))
+    return chosen["symbol"], float(chosen["ltp"]), False
+
+
+def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime):
+    """Formats and sends an All-Signal Trade Setup Journal card to Telegram (read-only)."""
+    side = bar_ev["raw_signal"]
+    bar_dt = bar_ev["bar_dt"]
+    spot_entry = float(bar_ev["spot_entry"])
+    spot_sl = float(bar_ev["spot_sl"])
+    spot_tp = float(bar_ev["spot_tp"])
+    atr = float(bar_ev["atr"])
+    rsi5 = float(bar_ev["rsi5"])
+
+    if bar_dt.weekday() == 2:
+        status_tag = "📝 JOURNAL ONLY (Wednesday)"
+    elif bar_dt.weekday() not in ALLOWED_WEEKDAYS:
+        status_tag = f"📝 JOURNAL ONLY ({bar_dt.strftime('%A')})"
+    elif bar_dt.hour not in ALLOWED_HOURS:
+        status_tag = f"📝 JOURNAL ONLY (Hour {bar_dt.hour:02d})"
+    elif state.get("daily_locked"):
+        status_tag = "📝 JOURNAL ONLY (Daily Kill-Switch Active)"
+    elif state.get("active_trade") is not None:
+        status_tag = "📝 JOURNAL ONLY (Trade Already Open)"
+    else:
+        status_tag = "✅ IN-SLOT (Test-B)"
+
+    opt_symbol, opt_ltp, in_budget = None, None, True
+    try:
+        opt_symbol, opt_ltp, in_budget = select_option_for_journal(fyers, side, spot_entry)
+    except Exception as exc:
+        logging.warning(f"Journal option lookup failed for {side}: {exc}")
+
+    spot_sl_diff = spot_sl - spot_entry
+    spot_tp_diff = spot_tp - spot_entry
+
+    if opt_symbol and opt_ltp is not None:
+        hard_cap_per_pt = MAX_LOSS_RUPEES / ORDER_QTY
+        hard_cap_sl = max(0.05, opt_ltp - hard_cap_per_pt)
+        est_opt_sl = max(0.05, opt_ltp - (abs(spot_entry - spot_sl) * 0.50))
+        est_opt_tp = opt_ltp + (abs(spot_tp - spot_entry) * 0.50)
+        est_profit = (est_opt_tp - opt_ltp) * ORDER_QTY
+        strike_lbl = opt_symbol if in_budget else f"{opt_symbol} (Out of ₹{MIN_OPTION_PREMIUM:.0f}-₹{MAX_OPTION_PREMIUM:.0f} budget)"
+
+        opt_block = (
+            f"🎯 Strike: <code>{strike_lbl}</code>\n"
+            f"📦 Qty: {ORDER_QTY} ({LOTS} Lot)\n"
+            f"💰 Option Entry (LTP): ₹{opt_ltp:.2f}\n\n"
+            f"🛑 Option HardCap SL (-₹{MAX_LOSS_RUPEES:,.0f}): ₹{hard_cap_sl:.2f} (-₹{hard_cap_per_pt:.2f}/pt)\n"
+            f"📉 Est. Option SL (Spot SL): ₹{est_opt_sl:.2f}\n"
+            f"📈 Est. Option Target (Spot TP): ₹{est_opt_tp:.2f} (+₹{est_profit:,.0f} est.)\n\n"
+        )
+    else:
+        opt_block = (
+            f"🎯 Strike: Unavailable (Option Chain error)\n"
+            f"📦 Qty: {ORDER_QTY} ({LOTS} Lot)\n\n"
+        )
+
+    msg = (
+        f"📝 <b>TRADE SETUP JOURNAL | BUY {side}</b>\n"
+        f"Status: {status_tag}\n"
+        f"Time: <code>{bar_dt.strftime('%Y-%m-%d %H:%M IST')}</code>\n\n"
+        f"{opt_block}"
+        f"📊 Spot Entry: {spot_entry:,.1f} | ATR: {atr:.1f} | RSI5: {rsi5:.1f}\n"
+        f"🔴 Spot SL: {spot_sl:,.1f} ({spot_sl_diff:+.1f} pt)\n"
+        f"🟢 Spot TP: {spot_tp:,.1f} ({spot_tp_diff:+.1f} pt)"
+    )
+    logging.info(
+        f"Journal Card Sent: BUY {side} | {opt_symbol or 'N/A'} @ ₹{opt_ltp if opt_ltp is not None else 0:.2f} | {status_tag}"
+    )
+    send_telegram(msg)
 
 
 # =====================================================================
@@ -1026,9 +1117,11 @@ def run_bot():
     current_day_str = now.strftime("%Y-%m-%d")
     state = load_bot_state(current_day_str)
     audited_token = None
+    last_polled_bar_slot = None
 
     logging.info(
         f"Clean Core v3.2 Booted | Mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
+        f"JournalBroadcast={'ON' if BROADCAST_ALL_SIGNALS else 'OFF'} | "
         f"StateDate={state['date']} | ActiveTrade={bool(state['active_trade'])} | DailyLocked={state['daily_locked']}"
     )
 
@@ -1043,7 +1136,9 @@ def run_bot():
                     "active_trade": None,
                     "daily_locked": False,
                     "last_checked_bar": None,
+                    "last_journal_bar": None,
                 }
+                last_polled_bar_slot = None
                 save_bot_state(state)
                 logging.info(f"New trading day detected: {today_str}")
 
@@ -1121,66 +1216,84 @@ def run_bot():
                     state["active_trade"] = None
                     save_bot_state(state)
 
-                time.sleep(2)
-                continue
-
             # ---------------------------------------------------------
-            # B. Entry Signal Check on 15m Bar Close
+            # B. Decoupled 15m Bar Scanner (Journal Mode + Test-B Execution)
             # ---------------------------------------------------------
-            if state["daily_locked"] or now.weekday() not in ALLOWED_WEEKDAYS:
-                time.sleep(30)
-                continue
+            in_journal_window = (
+                BROADCAST_ALL_SIGNALS
+                and (now.weekday() <= 4)
+                and ((now.hour == 9 and now.minute >= 15) or (10 <= now.hour <= 14) or (now.hour == 15 and now.minute <= 5))
+            )
+            in_exec_window = (
+                (state["active_trade"] is None)
+                and (not state["daily_locked"])
+                and (now.weekday() in ALLOWED_WEEKDAYS)
+                and (11 <= now.hour <= 13)
+            )
 
-            if (11 <= now.hour <= 13) and (now.minute % 15 == 0) and (now.second >= 3):
+            bar_ready_after_close = (now.minute % 15 != 0) or (now.second >= 3)
+            slot_key = f"{today_str}-{(now.hour * 60 + now.minute) // 15}"
+
+            if (in_journal_window or in_exec_window) and bar_ready_after_close and (last_polled_bar_slot != slot_key):
+                last_polled_bar_slot = slot_key
                 df = fetch_completed_15m_candles(fyers)
-                latest_bar_dt = df.iloc[-1]["dt"]
-                latest_bar_iso = latest_bar_dt.isoformat()
+                if not df.empty:
+                    latest_bar_dt = df.iloc[-1]["dt"]
+                    latest_bar_iso = latest_bar_dt.isoformat()
 
-                if state["last_checked_bar"] != latest_bar_iso:
-                    state["last_checked_bar"] = latest_bar_iso
-                    signal, bar_ev = evaluate_signal(df)
-                    if bar_ev:
-                        raw_lbl = bar_ev["raw_signal"] or "NONE"
-                        if bar_ev["raw_signal"]:
-                            status_note = bar_ev["slot_reason"]
-                        else:
-                            status_note = f"Failed={bar_ev['failed_checks']}"
-                        logging.info(
-                            f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | "
-                            f"Close={bar_ev['spot_entry']:.1f} | EMA5={bar_ev['ema5']:.1f} | "
-                            f"EMA15={bar_ev['ema15']:.1f} | RSI5={bar_ev['rsi5']:.1f} | "
-                            f"VWAP={bar_ev['vwap']:.1f} | RawSignal={raw_lbl} ({status_note})"
-                        )
-                    else:
-                        logging.info(f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | Signal: NONE (Warmup)")
-                    save_bot_state(state)
+                    if latest_bar_dt.date() == now.date():
+                        need_journal = in_journal_window and (state.get("last_journal_bar") != latest_bar_iso)
+                        need_exec = in_exec_window and (state.get("last_checked_bar") != latest_bar_iso)
 
-                    if signal:
-                        opt_symbol, opt_ltp = select_option_contract(fyers, signal["side"], signal["spot_entry"])
-                        if opt_symbol and opt_ltp is not None:
-                            filled, entry_px = execute_verified_entry(
-                                fyers, opt_symbol, ORDER_QTY, opt_ltp, f"CCV32_{signal['side']}"
-                            )
-                            if filled and entry_px is not None:
-                                state["active_trade"] = {
-                                    "side": signal["side"],
-                                    "opt_symbol": opt_symbol,
-                                    "opt_entry": float(entry_px),
-                                    "spot_sl": signal["spot_sl"],
-                                    "spot_tp": signal["spot_tp"],
-                                }
-                                save_bot_state(state)
-                                msg = (
-                                    f"🚀 <b>BUY {signal['side']} EXECUTED ({'LIVE' if LIVE_MODE else 'PAPER'})</b>\n"
-                                    f"Contract: <code>{opt_symbol}</code> ({ORDER_QTY} Qty)\n"
-                                    f"Option Entry: ₹{entry_px:.2f}\n"
-                                    f"Spot Entry: {signal['spot_entry']:.1f} | ATR: {signal['atr']:.1f}\n"
-                                    f"Spot SL: {signal['spot_sl']:.1f} | Spot TP: {signal['spot_tp']:.1f}"
+                        if need_journal or need_exec:
+                            signal, bar_ev = evaluate_signal(df)
+                            if bar_ev:
+                                raw_lbl = bar_ev["raw_signal"] or "NONE"
+                                status_note = bar_ev["slot_reason"] if bar_ev["raw_signal"] else f"Failed={bar_ev['failed_checks']}"
+                                logging.info(
+                                    f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | "
+                                    f"Close={bar_ev['spot_entry']:.1f} | EMA5={bar_ev['ema5']:.1f} | "
+                                    f"EMA15={bar_ev['ema15']:.1f} | RSI5={bar_ev['rsi5']:.1f} | "
+                                    f"VWAP={bar_ev['vwap']:.1f} | RawSignal={raw_lbl} ({status_note})"
                                 )
-                                send_telegram(msg)
-                time.sleep(10)
-            else:
-                time.sleep(1)
+                            else:
+                                logging.info(f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | Signal: NONE (Warmup)")
+
+                            if need_journal:
+                                if bar_ev and bar_ev["raw_signal"] in ("CE", "PE"):
+                                    send_journal_card(fyers, bar_ev, state, now)
+                                state["last_journal_bar"] = latest_bar_iso
+                                save_bot_state(state)
+
+                            if need_exec:
+                                state["last_checked_bar"] = latest_bar_iso
+                                save_bot_state(state)
+
+                                if signal:
+                                    opt_symbol, opt_ltp = select_option_contract(fyers, signal["side"], signal["spot_entry"])
+                                    if opt_symbol and opt_ltp is not None:
+                                        filled, entry_px = execute_verified_entry(
+                                            fyers, opt_symbol, ORDER_QTY, opt_ltp, f"CCV32_{signal['side']}"
+                                        )
+                                        if filled and entry_px is not None:
+                                            state["active_trade"] = {
+                                                "side": signal["side"],
+                                                "opt_symbol": opt_symbol,
+                                                "opt_entry": float(entry_px),
+                                                "spot_sl": signal["spot_sl"],
+                                                "spot_tp": signal["spot_tp"],
+                                            }
+                                            save_bot_state(state)
+                                            msg = (
+                                                f"🚀 <b>BUY {signal['side']} EXECUTED ({'LIVE' if LIVE_MODE else 'PAPER'})</b>\n"
+                                                f"Contract: <code>{opt_symbol}</code> ({ORDER_QTY} Qty)\n"
+                                                f"Option Entry: ₹{entry_px:.2f}\n"
+                                                f"Spot Entry: {signal['spot_entry']:.1f} | ATR: {signal['atr']:.1f}\n"
+                                                f"Spot SL: {signal['spot_sl']:.1f} | Spot TP: {signal['spot_tp']:.1f}"
+                                            )
+                                            send_telegram(msg)
+
+            time.sleep(2 if state["active_trade"] is not None else 1)
 
         except KeyboardInterrupt:
             logging.info("Bot stopped manually by user.")
