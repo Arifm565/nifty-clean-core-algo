@@ -1,11 +1,12 @@
 """
-Clean Core v3.2 (Test B) - Production-Hardened Standalone FYERS API v3 Algo Bot
+Clean Core v3.3 (Test B) - Production-Hardened Standalone FYERS API v3 Algo Bot
 Asset      : NIFTY 50 Options (Signals on NSE:NIFTY50-INDEX 15m)
 Capital    : Rs 20,000 | Qty: 65 (1 Nifty Lot)
 Schedule   : Mon, Tue, Thu, Fri | 11:00 AM - 12:59 PM IST (Wed OFF)
 Safety     : Env-controlled Paper Mode default, hot token reload, persistent state,
              strict Rs 95-185 budget guard, orderbook fill verification,
-             Market-sell exit fallback, -Rs 2,000 Hard Kill-Switch, 3:15 PM EOD Exit
+             Market-sell exit fallback, 2-Stage Late Profit-Lock Trailing SL,
+             -Rs 2,000 Hard Kill-Switch, 3:15 PM EOD Exit
 Audit      : Zero-impact Index + Option signal audit on connect and via --audit CLI
 """
 
@@ -65,6 +66,13 @@ USE_PE_VWAP = False
 USE_BB_SQUEEZE = True
 MAX_BUY_RSI = 75.0
 MIN_SELL_RSI = 25.0
+
+# 2-Stage Late Profit-Lock Trailing SL (v3.3)
+TRAIL_SL_ENABLED = os.getenv("TRAIL_SL_ENABLED", "true").strip().lower() == "true"
+TRAIL_STAGE1_TP_PCT = float(os.getenv("TRAIL_STAGE1_TP_PCT", "0.65"))
+TRAIL_STAGE1_ATR_BUF = float(os.getenv("TRAIL_STAGE1_ATR_BUF", "0.15"))
+TRAIL_STAGE2_TP_PCT = float(os.getenv("TRAIL_STAGE2_TP_PCT", "0.85"))
+TRAIL_STAGE2_ATR_BUF = float(os.getenv("TRAIL_STAGE2_ATR_BUF", "0.50"))
 
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -229,8 +237,9 @@ class TokenManager:
             logging.info(f"Connected to FYERS v3 as {name} ({mode_lbl})")
             if notify_telegram:
                 send_telegram(
-                    f"✅ <b>Clean Core v3.2 Ready ({mode_lbl})</b>\n"
-                    f"User: {name}\nQty: {ORDER_QTY} | Max Loss: ₹{MAX_LOSS_RUPEES:.0f}"
+                    f"✅ <b>Clean Core v3.3 Ready ({mode_lbl})</b>\n"
+                    f"User: {name}\nQty: {ORDER_QTY} | Max Loss: ₹{MAX_LOSS_RUPEES:.0f} | "
+                    f"ProfitLocker: {'ON' if TRAIL_SL_ENABLED else 'OFF'}"
                 )
             return self.client
 
@@ -453,6 +462,63 @@ def evaluate_signal(df: pd.DataFrame) -> tuple[dict | None, dict | None]:
     return None, ev
 
 
+def evaluate_trailing_sl(
+    side: str,
+    spot_entry: float,
+    current_spot_sl: float,
+    spot_tp: float,
+    atr: float,
+    trail_stage: int,
+    best_spot: float,
+    favorable_spot_price: float,
+) -> tuple[float, int, float, bool]:
+    """
+    Pure 2-stage late Profit-Lock Trailing Stop-Loss helper shared by live loop and signal audit.
+    Returns (new_spot_sl, new_stage, new_best_spot, stage_changed) and never loosens SL.
+    """
+    spot_entry = float(spot_entry)
+    new_spot_sl = float(current_spot_sl)
+    spot_tp = float(spot_tp)
+    atr = float(atr)
+    prev_stage = int(trail_stage)
+    new_stage = prev_stage
+    favorable_px = float(favorable_spot_price)
+    best_px = float(best_spot)
+
+    if side == "CE":
+        new_best_spot = max(best_px, favorable_px)
+        fav_move = new_best_spot - spot_entry
+    else:
+        new_best_spot = min(best_px, favorable_px)
+        fav_move = spot_entry - new_best_spot
+
+    tp_dist = abs(spot_tp - spot_entry)
+    if tp_dist <= 0 or atr <= 0:
+        return (round(new_spot_sl, 2), prev_stage, round(new_best_spot, 2), False)
+
+    progress = fav_move / tp_dist
+
+    if new_stage < 1 and progress >= TRAIL_STAGE1_TP_PCT:
+        target_sl = (
+            spot_entry + TRAIL_STAGE1_ATR_BUF * atr
+            if side == "CE"
+            else spot_entry - TRAIL_STAGE1_ATR_BUF * atr
+        )
+        new_spot_sl = max(new_spot_sl, target_sl) if side == "CE" else min(new_spot_sl, target_sl)
+        new_stage = 1
+
+    if new_stage < 2 and progress >= TRAIL_STAGE2_TP_PCT:
+        target_sl = (
+            spot_entry + TRAIL_STAGE2_ATR_BUF * atr
+            if side == "CE"
+            else spot_entry - TRAIL_STAGE2_ATR_BUF * atr
+        )
+        new_spot_sl = max(new_spot_sl, target_sl) if side == "CE" else min(new_spot_sl, target_sl)
+        new_stage = 2
+
+    return (round(new_spot_sl, 2), new_stage, round(new_best_spot, 2), new_stage > prev_stage)
+
+
 # =====================================================================
 # 5. SMART OPTION CHAIN SELECTOR (STRICT BUDGET GUARD + TUE ROLLOVER)
 # =====================================================================
@@ -611,13 +677,19 @@ def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime):
 AUDIT_API_SLEEP_SEC = 0.35
 
 
-def _track_spot_outcome(ind_df: pd.DataFrame, sig_idx: int, ev: dict, today_date) -> dict:
-    """Scans subsequent 15m bars on the same trading date up to 15:15 IST."""
+def _track_spot_outcome(
+    ind_df: pd.DataFrame, sig_idx: int, ev: dict, today_date, atr: float | None = None
+) -> dict:
+    """Scans subsequent 15m bars on the same trading date up to 15:15 IST with conservative trailing parity."""
     bar_dt = ev["bar_dt"]
     sig_date = bar_dt.date()
     side = ev["raw_signal"]
-    sl = ev["spot_sl"]
-    tp = ev["spot_tp"]
+    spot_entry = float(ev["spot_entry"])
+    sl = float(ev["spot_sl"])
+    tp = float(ev["spot_tp"])
+    atr_val = float(ev["atr"] if atr is None else atr)
+    trail_stage = 0
+    best_spot = spot_entry
 
     same_day_after = ind_df[
         (ind_df.index > sig_idx)
@@ -628,8 +700,8 @@ def _track_spot_outcome(ind_df: pd.DataFrame, sig_idx: int, ev: dict, today_date
     if same_day_after.empty:
         return {
             "status": "⏳ PENDING (No subsequent closed bar yet)",
-            "high": ev["spot_entry"],
-            "low": ev["spot_entry"],
+            "high": spot_entry,
+            "low": spot_entry,
             "exited": sig_date < today_date,
             "exit_dt": bar_dt if sig_date < today_date else None,
         }
@@ -640,16 +712,36 @@ def _track_spot_outcome(ind_df: pd.DataFrame, sig_idx: int, ev: dict, today_date
     for _, row in same_day_after.iterrows():
         bar_time = row["dt"]
         t_str = bar_time.strftime("%H:%M IST")
+        bar_high = float(row["high"])
+        bar_low = float(row["low"])
+
+        # Step 1: Test CURRENT sl/tp BEFORE ratcheting on this bar (conservative SL-first ordering)
         if side == "CE":
-            if float(row["low"]) <= sl:
-                return {"status": f"🛑 HIT SL at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
-            if float(row["high"]) >= tp:
+            if bar_low <= sl:
+                lbl = f"🔒 HIT TRAIL SL (S{trail_stage})" if trail_stage > 0 else "🛑 HIT SL"
+                return {"status": f"{lbl} at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
+            if bar_high >= tp:
                 return {"status": f"🎯 HIT TP at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
         else:
-            if float(row["high"]) >= sl:
-                return {"status": f"🛑 HIT SL at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
-            if float(row["low"]) <= tp:
+            if bar_high >= sl:
+                lbl = f"🔒 HIT TRAIL SL (S{trail_stage})" if trail_stage > 0 else "🛑 HIT SL"
+                return {"status": f"{lbl} at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
+            if bar_low <= tp:
                 return {"status": f"🎯 HIT TP at {t_str}", "high": post_high, "low": post_low, "exited": True, "exit_dt": bar_time}
+
+        # Step 2: Trade stayed open; ratchet Profit Locker on favorable bar extreme for subsequent bars
+        if TRAIL_SL_ENABLED and atr_val > 0:
+            fav_px = bar_high if side == "CE" else bar_low
+            sl, trail_stage, best_spot, _ = evaluate_trailing_sl(
+                side=side,
+                spot_entry=spot_entry,
+                current_spot_sl=sl,
+                spot_tp=tp,
+                atr=atr_val,
+                trail_stage=trail_stage,
+                best_spot=best_spot,
+                favorable_spot_price=fav_px,
+            )
 
     last_bar_dt = same_day_after.iloc[-1]["dt"]
     last_close = float(same_day_after.iloc[-1]["close"])
@@ -856,7 +948,7 @@ def audit_recent_signals(fyers, days: int = 1, send_tg: bool = False) -> list[st
     for sig_idx, ev, _ in signals_found:
         side = ev["raw_signal"]
         bar_dt = ev["bar_dt"]
-        idx_res = _track_spot_outcome(ind_df, sig_idx, ev, today_date)
+        idx_res = _track_spot_outcome(ind_df, sig_idx, ev, today_date, atr=ev["atr"])
         opt_symbol, tag = _select_audit_option_symbol(chain_cache, chain_err, side, ev["spot_entry"])
 
         odf = None
@@ -1120,7 +1212,8 @@ def run_bot():
     last_polled_bar_slot = None
 
     logging.info(
-        f"Clean Core v3.2 Booted | Mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
+        f"Clean Core v3.3 Booted | Mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
+        f"ProfitLocker={'ON' if TRAIL_SL_ENABLED else 'OFF'} | "
         f"JournalBroadcast={'ON' if BROADCAST_ALL_SIGNALS else 'OFF'} | "
         f"StateDate={state['date']} | ActiveTrade={bool(state['active_trade'])} | DailyLocked={state['daily_locked']}"
     )
@@ -1172,15 +1265,17 @@ def run_bot():
                 opt_ltp = ltps[active_trade["opt_symbol"]]
                 unrealized_pnl = (opt_ltp - active_trade["opt_entry"]) * ORDER_QTY
 
+                side = active_trade["side"]
+                trail_stage = int(active_trade.get("trail_stage", 0) or 0)
                 exit_reason = None
-                if active_trade["side"] == "CE":
+                if side == "CE":
                     if spot_ltp <= active_trade["spot_sl"]:
-                        exit_reason = "CE HARD SL 🛑"
+                        exit_reason = f"CE TRAIL SL (S{trail_stage}) 🔒" if trail_stage > 0 else "CE HARD SL 🛑"
                     elif spot_ltp >= active_trade["spot_tp"]:
                         exit_reason = "CE TARGET 🎯"
                 else:
                     if spot_ltp >= active_trade["spot_sl"]:
-                        exit_reason = "PE HARD SL 🛑"
+                        exit_reason = f"PE TRAIL SL (S{trail_stage}) 🔒" if trail_stage > 0 else "PE HARD SL 🛑"
                     elif spot_ltp <= active_trade["spot_tp"]:
                         exit_reason = "PE TARGET 🎯"
 
@@ -1188,6 +1283,42 @@ def run_bot():
                     exit_reason = f"HARD CAP -₹{MAX_LOSS_RUPEES:.0f} 🚨"
                 elif (now.hour > EOD_HOUR) or (now.hour == EOD_HOUR and now.minute >= EOD_MINUTE):
                     exit_reason = "3:15 PM EOD 🕒"
+
+                if exit_reason is None and TRAIL_SL_ENABLED:
+                    spot_entry = active_trade.get("spot_entry")
+                    atr_val = active_trade.get("atr")
+                    if spot_entry is not None and atr_val is not None and float(atr_val) > 0:
+                        old_sl = float(active_trade["spot_sl"])
+                        best_spot = active_trade.get("best_spot", spot_entry)
+                        new_sl, new_stage, new_best_spot, stage_changed = evaluate_trailing_sl(
+                            side=side,
+                            spot_entry=float(spot_entry),
+                            current_spot_sl=old_sl,
+                            spot_tp=float(active_trade["spot_tp"]),
+                            atr=float(atr_val),
+                            trail_stage=trail_stage,
+                            best_spot=float(best_spot),
+                            favorable_spot_price=float(spot_ltp),
+                        )
+                        if stage_changed or (new_sl != old_sl):
+                            active_trade["spot_sl"] = new_sl
+                            active_trade["trail_stage"] = new_stage
+                            active_trade["best_spot"] = new_best_spot
+                            save_bot_state(state)
+                            if stage_changed:
+                                init_sl = float(active_trade.get("initial_spot_sl", old_sl))
+                                spot_tp_val = float(active_trade["spot_tp"])
+                                trail_plain = (
+                                    f"🔒 PROFIT LOCKED (STAGE {new_stage}) | {side} | "
+                                    f"Spot: {spot_ltp:.1f} | New Spot SL: {new_sl:.1f} "
+                                    f"(Initial: {init_sl:.1f}) | TP: {spot_tp_val:.1f}"
+                                )
+                                logging.info(trail_plain)
+                                send_telegram(
+                                    f"🔒 <b>PROFIT LOCKED (STAGE {new_stage})</b> | {side} | "
+                                    f"Spot: {spot_ltp:.1f} | New Spot SL: {new_sl:.1f} "
+                                    f"(Initial: {init_sl:.1f}) | TP: {spot_tp_val:.1f}"
+                                )
 
                 if exit_reason:
                     exited, exit_px = execute_safe_exit(
@@ -1280,8 +1411,13 @@ def run_bot():
                                                 "side": signal["side"],
                                                 "opt_symbol": opt_symbol,
                                                 "opt_entry": float(entry_px),
-                                                "spot_sl": signal["spot_sl"],
-                                                "spot_tp": signal["spot_tp"],
+                                                "spot_entry": float(signal["spot_entry"]),
+                                                "initial_spot_sl": float(signal["spot_sl"]),
+                                                "spot_sl": float(signal["spot_sl"]),
+                                                "spot_tp": float(signal["spot_tp"]),
+                                                "atr": float(signal["atr"]),
+                                                "best_spot": float(signal["spot_entry"]),
+                                                "trail_stage": 0,
                                             }
                                             save_bot_state(state)
                                             msg = (
