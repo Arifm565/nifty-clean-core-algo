@@ -11,8 +11,10 @@ Audit      : Zero-impact Index + Option signal audit on connect and via --audit 
 """
 
 import argparse
+import csv
 import json
 import logging
+import math
 import os
 import sys
 import time
@@ -49,7 +51,7 @@ LOT_SIZE = 65                     # 2026 Nifty 50 Lot Size
 LOTS = 1
 ORDER_QTY = LOT_SIZE * LOTS       # 65 Qty
 MIN_OPTION_PREMIUM = 95.0         # Strict Rs 20,000 capital premium floor
-MAX_OPTION_PREMIUM = 185.0        # Strict Rs 20,000 capital premium cap
+MAX_OPTION_PREMIUM = float(os.getenv("MAX_OPTION_PREMIUM", "250.0"))  # Allow ATM strikes within Rs 20k (65*250=16,250)
 MAX_LOSS_RUPEES = 2000.0          # Daily / per-trade hard loss cap (-Rs 2,000)
 LIMIT_BUFFER_PTS = 2.5            # Market-Protection Limit Order buffer
 ORDER_FILL_TIMEOUT_SEC = 6.0      # Orderbook fill polling timeout
@@ -73,6 +75,15 @@ TRAIL_STAGE1_TP_PCT = float(os.getenv("TRAIL_STAGE1_TP_PCT", "0.65"))
 TRAIL_STAGE1_ATR_BUF = float(os.getenv("TRAIL_STAGE1_ATR_BUF", "0.15"))
 TRAIL_STAGE2_TP_PCT = float(os.getenv("TRAIL_STAGE2_TP_PCT", "0.85"))
 TRAIL_STAGE2_ATR_BUF = float(os.getenv("TRAIL_STAGE2_ATR_BUF", "0.50"))
+
+# Buyer Health Gate (Option Chain + Greeks) - Shadow Mode by default
+HEALTH_GATE_ENABLED = os.getenv("HEALTH_GATE_ENABLED", "true").strip().lower() == "true"
+HEALTH_GATE_BLOCK = os.getenv("HEALTH_GATE_BLOCK", "false").strip().lower() == "true"
+MAX_THETA_PCT_DAY = float(os.getenv("MAX_THETA_PCT_DAY", "0.25"))
+MIN_DELTA = float(os.getenv("MIN_DELTA", "0.45"))
+MAX_DELTA = float(os.getenv("MAX_DELTA", "0.65"))
+MAX_SPREAD_RS = float(os.getenv("MAX_SPREAD_RS", "1.50"))
+HEALTH_JOURNAL_CSV = os.path.join(DATA_DIR, "health_gate_journal.csv")
 
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -522,7 +533,7 @@ def evaluate_trailing_sl(
 # =====================================================================
 # 5. SMART OPTION CHAIN SELECTOR (STRICT BUDGET GUARD + TUE ROLLOVER)
 # =====================================================================
-def _fetch_full_option_chain(fyers, ref_date=None) -> list[dict]:
+def _fetch_full_option_chain_with_expiry(fyers, ref_date=None) -> tuple[list[dict], str]:
     """Fetches FYERS Option Chain v3 contracts applying Tuesday next-week expiry rollover."""
     check_date = ref_date or datetime.now(IST)
     is_tuesday = (check_date.weekday() == 1)
@@ -533,6 +544,7 @@ def _fetch_full_option_chain(fyers, ref_date=None) -> list[dict]:
 
     expiries = base_resp["data"].get("expiryData", [])
     chain = base_resp["data"].get("optionsChain", [])
+    expiry_epoch = str(expiries[0]["expiry"]) if expiries and "expiry" in expiries[0] else ""
 
     if is_tuesday and len(expiries) >= 2:
         next_exp_ts = str(expiries[1]["expiry"])
@@ -541,7 +553,13 @@ def _fetch_full_option_chain(fyers, ref_date=None) -> list[dict]:
         nw_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 10, "timestamp": next_exp_ts})
         if nw_resp.get("s") == "ok":
             chain = nw_resp["data"].get("optionsChain", [])
+            expiry_epoch = next_exp_ts
 
+    return chain, expiry_epoch
+
+
+def _fetch_full_option_chain(fyers, ref_date=None) -> list[dict]:
+    chain, _ = _fetch_full_option_chain_with_expiry(fyers, ref_date=ref_date)
     return chain
 
 
@@ -557,12 +575,10 @@ def _fetch_option_chain_candidates(fyers, option_type: str, ref_date=None, chain
     return candidates
 
 
-def select_option_contract(fyers, option_type: str, spot_price: float):
-    """
-    Live trade strike selector: strictly enforces Rs 95 - Rs 185 premium cap;
-    skips trade and alerts Telegram if none qualify.
-    """
-    candidates = _fetch_option_chain_candidates(fyers, option_type)
+def _select_option_contract_with_expiry(fyers, option_type: str, spot_price: float) -> tuple[str | None, float | None, str]:
+    """Live trade strike selector returning (symbol, ltp, expiry_epoch) with strict budget guard."""
+    chain, expiry_epoch = _fetch_full_option_chain_with_expiry(fyers)
+    candidates = _fetch_option_chain_candidates(fyers, option_type, chain_cache=chain)
 
     budget_ok = [
         c for c in candidates
@@ -577,32 +593,352 @@ def select_option_contract(fyers, option_type: str, spot_price: float):
         )
         logging.warning(f"Strict Budget Guard skipped {option_type}: no strike in {MIN_OPTION_PREMIUM}-{MAX_OPTION_PREMIUM}")
         send_telegram(msg)
-        return None, None
+        return None, None, expiry_epoch
 
     chosen = min(budget_ok, key=lambda x: abs(float(x["strike_price"]) - spot_price))
-    return chosen["symbol"], float(chosen["ltp"])
+    return chosen["symbol"], float(chosen["ltp"]), expiry_epoch
 
 
-def select_option_for_journal(fyers, option_type: str, spot_price: float) -> tuple[str | None, float | None, bool]:
+def select_option_contract(fyers, option_type: str, spot_price: float):
     """
-    Option selector for All-Signal Journal Mode:
-    Prefers strikes in Rs 95-185 budget; falls back to nearest ATM strike (in_budget=False)
-    for display only without triggering live-trade skip alerts.
+    Live trade strike selector: strictly enforces MIN_OPTION_PREMIUM - MAX_OPTION_PREMIUM cap;
+    skips trade and alerts Telegram if none qualify.
     """
-    candidates = _fetch_option_chain_candidates(fyers, option_type)
+    symbol, ltp, _ = _select_option_contract_with_expiry(fyers, option_type, spot_price)
+    return symbol, ltp
+
+
+def _select_option_for_journal_with_expiry(fyers, option_type: str, spot_price: float) -> tuple[str | None, float | None, bool, str]:
+    chain, expiry_epoch = _fetch_full_option_chain_with_expiry(fyers)
+    candidates = _fetch_option_chain_candidates(fyers, option_type, chain_cache=chain)
     budget_ok = [
         c for c in candidates
         if MIN_OPTION_PREMIUM <= float(c["ltp"]) <= MAX_OPTION_PREMIUM
     ]
     if budget_ok:
         chosen = min(budget_ok, key=lambda x: abs(float(x["strike_price"]) - spot_price))
-        return chosen["symbol"], float(chosen["ltp"]), True
+        return chosen["symbol"], float(chosen["ltp"]), True, expiry_epoch
 
     chosen = min(candidates, key=lambda x: abs(float(x["strike_price"]) - spot_price))
-    return chosen["symbol"], float(chosen["ltp"]), False
+    return chosen["symbol"], float(chosen["ltp"]), False, expiry_epoch
 
 
-def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime):
+def select_option_for_journal(fyers, option_type: str, spot_price: float) -> tuple[str | None, float | None, bool]:
+    """
+    Option selector for All-Signal Journal Mode:
+    Prefers strikes in MIN_OPTION_PREMIUM-MAX_OPTION_PREMIUM budget; falls back to nearest ATM strike
+    (in_budget=False) for display only without triggering live-trade skip alerts.
+    """
+    symbol, ltp, in_budget, _ = _select_option_for_journal_with_expiry(fyers, option_type, spot_price)
+    return symbol, ltp, in_budget
+
+
+def _safe_float(val) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _extract_greek(item: dict, key: str) -> float | None:
+    """Reads a Greek/IV field from FYERS nested `greeks` dict or top-level contract dict."""
+    greeks = item.get("greeks") if isinstance(item.get("greeks"), dict) else {}
+    if key in greeks and greeks[key] is not None:
+        return _safe_float(greeks[key])
+    return _safe_float(item.get(key))
+
+
+def evaluate_buyer_health(
+    fyers,
+    symbol: str,
+    side: str,
+    spot_ltp: float,
+    atr14: float,
+    expiry_epoch: str = "",
+) -> tuple[str, str, list[str], dict]:
+    """
+    Evaluates Option Chain Health and Option Greeks Health for a candidate buyer entry.
+    Intended to run ONLY when a 15m bar emits a raw CE/PE signal (never inside the 2s monitor loop).
+    Returns (oc_status, greek_status, reasons, metrics).
+    """
+    oc_reasons: list[str] = []
+    greek_reasons: list[str] = []
+    metrics: dict = {
+        "pcr": None,
+        "oi_wall_strike": None,
+        "oi_wall_oichp": None,
+        "vix_ltp": None,
+        "vix_chp": None,
+        "spread": None,
+        "max_spread": None,
+        "delta": None,
+        "theta": None,
+        "theta_pct_day": None,
+        "theta_delta_ratio": None,
+        "atr_theta_cap": round(0.45 * float(atr14), 2) if atr14 and atr14 > 0 else None,
+        "iv": None,
+        "gamma": None,
+        "vega": None,
+        "ltp": None,
+    }
+
+    # 1. Option Chain with Greeks=1
+    try:
+        oc_resp = fyers.optionchain(
+            data={
+                "symbol": SPOT_SYMBOL,
+                "strikecount": 10,
+                "timestamp": str(expiry_epoch or ""),
+                "greeks": "1",
+            }
+        )
+    except Exception as exc:
+        return "UNHEALTHY", "UNHEALTHY", [f"OptionChain exception: {exc}"], metrics
+
+    if not isinstance(oc_resp, dict) or oc_resp.get("s") != "ok":
+        return "UNHEALTHY", "UNHEALTHY", [f"OptionChain error: {oc_resp}"], metrics
+
+    oc_data = oc_resp.get("data", {}) if isinstance(oc_resp.get("data"), dict) else {}
+    chain = oc_data.get("optionsChain", []) or []
+
+    # India VIX (prefer inline indiavixData from FYERS optionchain to avoid an extra API call)
+    vix_data = oc_data.get("indiavixData") if isinstance(oc_data.get("indiavixData"), dict) else {}
+    vix_ltp = _safe_float(vix_data.get("ltp"))
+    vix_chp = _safe_float(vix_data.get("chp"))
+    if vix_chp is None and hasattr(fyers, "quotes"):
+        try:
+            q_resp = fyers.quotes(data={"symbols": "NSE:INDIAVIX-INDEX"})
+            if isinstance(q_resp, dict) and q_resp.get("s") == "ok" and q_resp.get("d"):
+                qv = q_resp["d"][0].get("v", {})
+                vix_ltp = _safe_float(qv.get("lp"))
+                vix_chp = _safe_float(qv.get("chp"))
+        except Exception as exc:
+            logging.warning(f"India VIX quote lookup failed (non-fatal): {exc}")
+    metrics["vix_ltp"] = vix_ltp
+    metrics["vix_chp"] = vix_chp
+
+    # Overall PCR (safe when call OI == 0: never emit misleading 0.0)
+    total_ce_oi = _safe_float(oc_data.get("callOi"))
+    total_pe_oi = _safe_float(oc_data.get("putOi"))
+    if total_ce_oi is None or total_pe_oi is None:
+        total_ce_oi = sum(_safe_float(x.get("oi")) or 0.0 for x in chain if x.get("option_type") == "CE")
+        total_pe_oi = sum(_safe_float(x.get("oi")) or 0.0 for x in chain if x.get("option_type") == "PE")
+    if total_ce_oi > 0:
+        metrics["pcr"] = round(total_pe_oi / total_ce_oi, 2)
+    elif total_pe_oi > 0:
+        metrics["pcr"] = float("inf")
+    else:
+        metrics["pcr"] = None
+
+    # Locate selected strike contract
+    target = next((item for item in chain if item.get("symbol") == symbol), None)
+    if target is None:
+        side_items = [item for item in chain if item.get("option_type") == side and (_safe_float(item.get("strike_price")) or 0) > 0]
+        if side_items:
+            target = min(side_items, key=lambda x: abs((_safe_float(x.get("strike_price")) or 0.0) - float(spot_ltp)))
+
+    if target is None:
+        oc_reasons.append(f"Strike {symbol} missing from OptionChain")
+        greek_reasons.append(f"Greeks missing for {symbol}")
+        return "UNHEALTHY", "UNHEALTHY", oc_reasons + greek_reasons, metrics
+
+    opt_ltp = _safe_float(target.get("ltp")) or 0.0
+    metrics["ltp"] = opt_ltp
+    metrics["delta"] = _extract_greek(target, "delta")
+    metrics["theta"] = _extract_greek(target, "theta")
+    metrics["gamma"] = _extract_greek(target, "gamma")
+    metrics["vega"] = _extract_greek(target, "vega")
+    metrics["iv"] = _extract_greek(target, "iv")
+
+    # 2. Immediate opposing OI Wall (50-100 pts ahead; fail if oichp >= 40%)
+    if side == "CE":
+        ahead = [
+            x for x in chain
+            if x.get("option_type") == "CE"
+            and (_safe_float(x.get("strike_price")) is not None)
+            and (float(spot_ltp) + 50.0 <= float(x["strike_price"]) <= float(spot_ltp) + 100.0)
+        ]
+    else:
+        ahead = [
+            x for x in chain
+            if x.get("option_type") == "PE"
+            and (_safe_float(x.get("strike_price")) is not None)
+            and (float(spot_ltp) - 100.0 <= float(x["strike_price"]) <= float(spot_ltp) - 50.0)
+        ]
+
+    wall_candidates = [
+        (_safe_float(x.get("strike_price")), _safe_float(x.get("oichp")))
+        for x in ahead
+        if _safe_float(x.get("oichp")) is not None
+    ]
+    if wall_candidates:
+        wall_strike, wall_oichp = max(wall_candidates, key=lambda pair: pair[1])
+        metrics["oi_wall_strike"] = wall_strike
+        metrics["oi_wall_oichp"] = round(wall_oichp, 2)
+        if wall_oichp >= 40.0:
+            oc_reasons.append(f"OI Wall {wall_strike:.0f} {side} ({wall_oichp:+.1f}% >= 40%)")
+
+    # 3. Depth / Bid-Ask Spread Check (single call)
+    max_spread = max(MAX_SPREAD_RS, opt_ltp * 0.008)
+    metrics["max_spread"] = round(max_spread, 2)
+    spread = None
+    try:
+        d_resp = fyers.depth(data={"symbol": symbol, "ohlcv_flag": "1"})
+        if isinstance(d_resp, dict) and d_resp.get("s") == "ok":
+            d_entry = d_resp.get("d", {}).get(symbol, {})
+            bids = d_entry.get("bids") or []
+            asks = d_entry.get("ask") or d_entry.get("asks") or []
+            best_bid = _safe_float(bids[0].get("price")) if bids and isinstance(bids[0], dict) else None
+            best_ask = _safe_float(asks[0].get("price")) if asks and isinstance(asks[0], dict) else None
+            if best_bid is not None and best_ask is not None and best_bid > 0 and best_ask >= best_bid:
+                spread = round(best_ask - best_bid, 2)
+    except Exception as exc:
+        logging.warning(f"Depth lookup failed for {symbol}: {exc}")
+
+    metrics["spread"] = spread
+    if spread is None:
+        oc_reasons.append("Spread unavailable")
+    elif spread > max_spread:
+        oc_reasons.append(f"Wide spread ₹{spread:.2f} > ₹{max_spread:.2f}")
+
+    # 4. India VIX IV Crush Check (must be > -8%)
+    if vix_chp is not None and vix_chp <= -8.0:
+        oc_reasons.append(f"IV crush (VIX {vix_chp:+.1f}% <= -8%)")
+
+    # 5. Option Greeks Health
+    delta = metrics["delta"]
+    theta = metrics["theta"]
+    if delta is None:
+        greek_reasons.append("Delta unavailable")
+    elif not (MIN_DELTA <= abs(delta) <= MAX_DELTA):
+        greek_reasons.append(f"|Delta| {abs(delta):.2f} outside [{MIN_DELTA:.2f}, {MAX_DELTA:.2f}]")
+
+    if theta is None or opt_ltp <= 0:
+        greek_reasons.append("Theta/LTP unavailable")
+    else:
+        theta_pct_day = abs(theta) / opt_ltp
+        metrics["theta_pct_day"] = round(theta_pct_day, 4)
+        if theta_pct_day > MAX_THETA_PCT_DAY:
+            greek_reasons.append(f"Theta decay {theta_pct_day * 100:.1f}%/d > {MAX_THETA_PCT_DAY * 100:.0f}%")
+
+    if delta is not None and theta is not None and abs(delta) > 0 and atr14 and atr14 > 0:
+        theta_delta_ratio = abs(theta) / abs(delta)
+        atr_cap = 0.45 * float(atr14)
+        metrics["theta_delta_ratio"] = round(theta_delta_ratio, 2)
+        metrics["atr_theta_cap"] = round(atr_cap, 2)
+        if theta_delta_ratio > atr_cap:
+            greek_reasons.append(f"|Theta/Delta| {theta_delta_ratio:.1f} > 0.45*ATR ({atr_cap:.1f})")
+
+    oc_status = "UNHEALTHY" if oc_reasons else "HEALTHY"
+    greek_status = "UNHEALTHY" if greek_reasons else "HEALTHY"
+    return oc_status, greek_status, oc_reasons + greek_reasons, metrics
+
+
+def _json_safe_metrics(metrics: dict | None) -> dict:
+    if not isinstance(metrics, dict):
+        return {}
+    out = {}
+    for k, v in metrics.items():
+        if isinstance(v, float) and not math.isfinite(v):
+            out[k] = str(v)
+        else:
+            out[k] = v
+    return out
+
+
+def append_health_journal_csv(
+    event: str,
+    side: str,
+    opt_symbol: str,
+    opt_entry: float | None,
+    oc_health: str,
+    greek_health: str,
+    health_reasons: list[str] | None,
+    metrics: dict | None,
+    exit_reason: str = "",
+    gross_pnl_rs: float | None = None,
+):
+    """Appends a Buyer Health Gate audit row to data/health_gate_journal.csv."""
+    try:
+        os.makedirs(os.path.dirname(HEALTH_JOURNAL_CSV), exist_ok=True)
+        file_exists = os.path.exists(HEALTH_JOURNAL_CSV)
+        m = metrics or {}
+        headers = [
+            "timestamp", "event", "side", "opt_symbol", "opt_entry", "exit_reason", "gross_pnl_rs",
+            "oc_health", "greek_health", "health_reasons",
+            "pcr", "oi_wall_oichp", "vix_chp", "spread", "delta", "theta", "theta_pct_day", "iv", "gamma", "vega",
+        ]
+        row = {
+            "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
+            "event": event,
+            "side": side,
+            "opt_symbol": opt_symbol,
+            "opt_entry": "" if opt_entry is None else f"{opt_entry:.2f}",
+            "exit_reason": exit_reason,
+            "gross_pnl_rs": "" if gross_pnl_rs is None else f"{gross_pnl_rs:.2f}",
+            "oc_health": oc_health,
+            "greek_health": greek_health,
+            "health_reasons": "; ".join(health_reasons or []),
+            "pcr": "" if m.get("pcr") is None else m.get("pcr"),
+            "oi_wall_oichp": "" if m.get("oi_wall_oichp") is None else m.get("oi_wall_oichp"),
+            "vix_chp": "" if m.get("vix_chp") is None else m.get("vix_chp"),
+            "spread": "" if m.get("spread") is None else m.get("spread"),
+            "delta": "" if m.get("delta") is None else m.get("delta"),
+            "theta": "" if m.get("theta") is None else m.get("theta"),
+            "theta_pct_day": "" if m.get("theta_pct_day") is None else m.get("theta_pct_day"),
+            "iv": "" if m.get("iv") is None else m.get("iv"),
+            "gamma": "" if m.get("gamma") is None else m.get("gamma"),
+            "vega": "" if m.get("vega") is None else m.get("vega"),
+        }
+        with open(HEALTH_JOURNAL_CSV, "a", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=headers)
+            if not file_exists:
+                writer.writeheader()
+            writer.writerow(row)
+    except Exception as exc:
+        logging.warning(f"Failed writing health journal CSV: {exc}")
+
+
+def _format_health_block(oc_status: str, greek_status: str, reasons: list[str], metrics: dict) -> str:
+    mode_lbl = "Blocking" if HEALTH_GATE_BLOCK else "Shadow Mode"
+    oc_icon = "🟢" if oc_status == "HEALTHY" else "🔴"
+    gr_icon = "🟢" if greek_status == "HEALTHY" else "🔴"
+
+    pcr_val = metrics.get("pcr")
+    pcr_str = "N/A" if pcr_val is None else ("inf" if isinstance(pcr_val, float) and math.isinf(pcr_val) else f"{pcr_val}")
+    oi_val = metrics.get("oi_wall_oichp")
+    oi_str = f"{oi_val:+.1f}%" if oi_val is not None else "N/A"
+    vix_ltp = metrics.get("vix_ltp")
+    vix_chp = metrics.get("vix_chp")
+    vix_str = (
+        f"{vix_ltp:.2f} ({vix_chp:+.1f}%)" if vix_ltp is not None and vix_chp is not None
+        else (f"{vix_chp:+.1f}%" if vix_chp is not None else "N/A")
+    )
+    sp_val = metrics.get("spread")
+    sp_str = f"₹{sp_val:.2f}" if sp_val is not None else "N/A"
+
+    d_str = f"{metrics['delta']:.2f}" if metrics.get("delta") is not None else "N/A"
+    th_str = f"{metrics['theta']:.2f}" if metrics.get("theta") is not None else "N/A"
+    thp_str = f"{metrics['theta_pct_day'] * 100:.1f}%" if metrics.get("theta_pct_day") is not None else "N/A"
+    iv_str = f"{metrics['iv']:.1f}%" if metrics.get("iv") is not None else "N/A"
+    gm_str = f"{metrics['gamma']:.5f}" if metrics.get("gamma") is not None else "N/A"
+    vg_str = f"{metrics['vega']:.2f}" if metrics.get("vega") is not None else "N/A"
+
+    lines = [
+        f"\n\n🩺 <b>BUYER HEALTH CHECK ({mode_lbl})</b>",
+        f"Option Chain: {oc_icon} {oc_status} | Option Greeks: {gr_icon} {greek_status}",
+        f"PCR: {pcr_str} | OI Wall: {oi_str} | VIX: {vix_str} | Spread: {sp_str}",
+        f"Δ: {d_str} | Θ: {th_str} | Θ%/d: {thp_str} | IV: {iv_str} | Γ: {gm_str} | Vega: {vg_str}",
+    ]
+    if reasons:
+        lines.append(f"Reason(s): {'; '.join(reasons)}")
+    return "\n".join(lines)
+
+
+def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime) -> tuple[str | None, tuple | None]:
     """Formats and sends an All-Signal Trade Setup Journal card to Telegram (read-only)."""
     side = bar_ev["raw_signal"]
     bar_dt = bar_ev["bar_dt"]
@@ -625,11 +961,31 @@ def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime):
     else:
         status_tag = "✅ IN-SLOT (Test-B)"
 
-    opt_symbol, opt_ltp, in_budget = None, None, True
+    opt_symbol, opt_ltp, in_budget, expiry_epoch = None, None, True, ""
     try:
-        opt_symbol, opt_ltp, in_budget = select_option_for_journal(fyers, side, spot_entry)
+        opt_symbol, opt_ltp, in_budget, expiry_epoch = _select_option_for_journal_with_expiry(fyers, side, spot_entry)
     except Exception as exc:
         logging.warning(f"Journal option lookup failed for {side}: {exc}")
+
+    health_result = None
+    health_block = ""
+    if HEALTH_GATE_ENABLED and opt_symbol:
+        health_result = evaluate_buyer_health(fyers, opt_symbol, side, spot_entry, atr, expiry_epoch)
+        oc_status, greek_status, h_reasons, h_metrics = health_result
+        health_block = _format_health_block(oc_status, greek_status, h_reasons, h_metrics)
+        logging.info(
+            f"[BuyerHealth] {opt_symbol} | OC={oc_status} | Greeks={greek_status} | Reasons={h_reasons}"
+        )
+        append_health_journal_csv(
+            event="JOURNAL",
+            side=side,
+            opt_symbol=opt_symbol,
+            opt_entry=opt_ltp,
+            oc_health=oc_status,
+            greek_health=greek_status,
+            health_reasons=h_reasons,
+            metrics=h_metrics,
+        )
 
     spot_sl_diff = spot_sl - spot_entry
     spot_tp_diff = spot_tp - spot_entry
@@ -664,11 +1020,13 @@ def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime):
         f"📊 Spot Entry: {spot_entry:,.1f} | ATR: {atr:.1f} | RSI5: {rsi5:.1f}\n"
         f"🔴 Spot SL: {spot_sl:,.1f} ({spot_sl_diff:+.1f} pt)\n"
         f"🟢 Spot TP: {spot_tp:,.1f} ({spot_tp_diff:+.1f} pt)"
+        f"{health_block}"
     )
     logging.info(
         f"Journal Card Sent: BUY {side} | {opt_symbol or 'N/A'} @ ₹{opt_ltp if opt_ltp is not None else 0:.2f} | {status_tag}"
     )
     send_telegram(msg)
+    return opt_symbol, health_result
 
 
 # =====================================================================
@@ -1214,6 +1572,7 @@ def run_bot():
     logging.info(
         f"Clean Core v3.3 Booted | Mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
         f"ProfitLocker={'ON' if TRAIL_SL_ENABLED else 'OFF'} | "
+        f"HealthGate={'OFF' if not HEALTH_GATE_ENABLED else ('BLOCK' if HEALTH_GATE_BLOCK else 'SHADOW')} | "
         f"JournalBroadcast={'ON' if BROADCAST_ALL_SIGNALS else 'OFF'} | "
         f"StateDate={state['date']} | ActiveTrade={bool(state['active_trade'])} | DailyLocked={state['daily_locked']}"
     )
@@ -1340,6 +1699,19 @@ def run_bot():
                     logging.info(msg.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", ""))
                     send_telegram(msg)
 
+                    append_health_journal_csv(
+                        event="TRADE_EXIT",
+                        side=active_trade["side"],
+                        opt_symbol=active_trade["opt_symbol"],
+                        opt_entry=active_trade["opt_entry"],
+                        oc_health=active_trade.get("oc_health", "UNKNOWN"),
+                        greek_health=active_trade.get("greek_health", "UNKNOWN"),
+                        health_reasons=active_trade.get("health_reasons", []),
+                        metrics=active_trade.get("health_metrics", {}),
+                        exit_reason=exit_reason,
+                        gross_pnl_rs=realized_pnl,
+                    )
+
                     if "SL" in exit_reason or "CAP" in exit_reason:
                         state["daily_locked"] = True
                         send_telegram("🔒 <b>Daily Kill-Switch Triggered:</b> No more trades today.")
@@ -1390,9 +1762,10 @@ def run_bot():
                             else:
                                 logging.info(f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | Signal: NONE (Warmup)")
 
+                            journal_opt_sym, journal_health = None, None
                             if need_journal:
                                 if bar_ev and bar_ev["raw_signal"] in ("CE", "PE"):
-                                    send_journal_card(fyers, bar_ev, state, now)
+                                    journal_opt_sym, journal_health = send_journal_card(fyers, bar_ev, state, now)
                                 state["last_journal_bar"] = latest_bar_iso
                                 save_bot_state(state)
 
@@ -1401,33 +1774,65 @@ def run_bot():
                                 save_bot_state(state)
 
                                 if signal:
-                                    opt_symbol, opt_ltp = select_option_contract(fyers, signal["side"], signal["spot_entry"])
+                                    opt_symbol, opt_ltp, expiry_epoch = _select_option_contract_with_expiry(
+                                        fyers, signal["side"], signal["spot_entry"]
+                                    )
                                     if opt_symbol and opt_ltp is not None:
-                                        filled, entry_px = execute_verified_entry(
-                                            fyers, opt_symbol, ORDER_QTY, opt_ltp, f"CCV32_{signal['side']}"
-                                        )
-                                        if filled and entry_px is not None:
-                                            state["active_trade"] = {
-                                                "side": signal["side"],
-                                                "opt_symbol": opt_symbol,
-                                                "opt_entry": float(entry_px),
-                                                "spot_entry": float(signal["spot_entry"]),
-                                                "initial_spot_sl": float(signal["spot_sl"]),
-                                                "spot_sl": float(signal["spot_sl"]),
-                                                "spot_tp": float(signal["spot_tp"]),
-                                                "atr": float(signal["atr"]),
-                                                "best_spot": float(signal["spot_entry"]),
-                                                "trail_stage": 0,
-                                            }
-                                            save_bot_state(state)
-                                            msg = (
-                                                f"🚀 <b>BUY {signal['side']} EXECUTED ({'LIVE' if LIVE_MODE else 'PAPER'})</b>\n"
-                                                f"Contract: <code>{opt_symbol}</code> ({ORDER_QTY} Qty)\n"
-                                                f"Option Entry: ₹{entry_px:.2f}\n"
-                                                f"Spot Entry: {signal['spot_entry']:.1f} | ATR: {signal['atr']:.1f}\n"
-                                                f"Spot SL: {signal['spot_sl']:.1f} | Spot TP: {signal['spot_tp']:.1f}"
+                                        oc_health, greek_health, h_reasons, h_metrics = "SKIPPED", "SKIPPED", [], {}
+                                        blocked_by_health = False
+                                        if HEALTH_GATE_ENABLED:
+                                            if journal_health is not None and journal_opt_sym == opt_symbol:
+                                                oc_health, greek_health, h_reasons, h_metrics = journal_health
+                                            else:
+                                                oc_health, greek_health, h_reasons, h_metrics = evaluate_buyer_health(
+                                                    fyers, opt_symbol, signal["side"], signal["spot_entry"], signal["atr"], expiry_epoch
+                                                )
+                                                logging.info(
+                                                    f"[BuyerHealth] {opt_symbol} | OC={oc_health} | Greeks={greek_health} | Reasons={h_reasons}"
+                                                )
+                                            if HEALTH_GATE_BLOCK and (oc_health == "UNHEALTHY" or greek_health == "UNHEALTHY"):
+                                                blocked_by_health = True
+                                                logging.warning(
+                                                    f"Trade BLOCKED by Buyer Health Gate: {opt_symbol} | {h_reasons}"
+                                                )
+                                                send_telegram(
+                                                    f"⛔ <b>Trade Blocked (Buyer Health Gate)</b>\n"
+                                                    f"<code>{opt_symbol}</code>\n"
+                                                    f"OC: {oc_health} | Greeks: {greek_health}\n"
+                                                    f"Reason(s): {'; '.join(h_reasons)}"
+                                                )
+
+                                        if not blocked_by_health:
+                                            filled, entry_px = execute_verified_entry(
+                                                fyers, opt_symbol, ORDER_QTY, opt_ltp, f"CCV32_{signal['side']}"
                                             )
-                                            send_telegram(msg)
+                                            if filled and entry_px is not None:
+                                                state["active_trade"] = {
+                                                    "side": signal["side"],
+                                                    "opt_symbol": opt_symbol,
+                                                    "opt_entry": float(entry_px),
+                                                    "spot_entry": float(signal["spot_entry"]),
+                                                    "initial_spot_sl": float(signal["spot_sl"]),
+                                                    "spot_sl": float(signal["spot_sl"]),
+                                                    "spot_tp": float(signal["spot_tp"]),
+                                                    "atr": float(signal["atr"]),
+                                                    "best_spot": float(signal["spot_entry"]),
+                                                    "trail_stage": 0,
+                                                    "oc_health": oc_health,
+                                                    "greek_health": greek_health,
+                                                    "health_reasons": h_reasons,
+                                                    "health_metrics": _json_safe_metrics(h_metrics),
+                                                }
+                                                save_bot_state(state)
+                                                msg = (
+                                                    f"🚀 <b>BUY {signal['side']} EXECUTED ({'LIVE' if LIVE_MODE else 'PAPER'})</b>\n"
+                                                    f"Contract: <code>{opt_symbol}</code> ({ORDER_QTY} Qty)\n"
+                                                    f"Option Entry: ₹{entry_px:.2f}\n"
+                                                    f"Spot Entry: {signal['spot_entry']:.1f} | ATR: {signal['atr']:.1f}\n"
+                                                    f"Spot SL: {signal['spot_sl']:.1f} | Spot TP: {signal['spot_tp']:.1f}\n"
+                                                    f"Buyer Health: OC={oc_health} | Greeks={greek_health}"
+                                                )
+                                                send_telegram(msg)
 
             time.sleep(2 if state["active_trade"] is not None else 1)
 
