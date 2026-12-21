@@ -229,6 +229,15 @@ class TestBuyerHealthGate(unittest.TestCase):
         sl, stg, _, chg = bot.evaluate_trailing_sl("PE", 25582.8, 25669.3, 25463.9, 54.0, 0, 25582.8, 25480.8)
         self.assertEqual((sl, stg, chg), (25555.8, 2, True))
 
+    def test_daily_quota_and_rate_limit_classifiers(self):
+        daily_err = "Quotes API error: {'code': -360, 'message': \"You've reached the Standard plan limit of 5,000 requests/day.\", 's': 'error'}"
+        sec_err = "Option Chain API error: {'code': -360, 'message': \"You've reached the Standard plan limit of 5 requests/second.\", 's': 'error'}"
+        self.assertTrue(bot.is_daily_limit_error(daily_err))
+        self.assertFalse(bot.is_rate_limit_error(daily_err))
+        self.assertFalse(bot.is_daily_limit_error(sec_err))
+        self.assertTrue(bot.is_rate_limit_error(sec_err))
+        self.assertGreaterEqual(bot.MONITOR_POLL_SEC, 10.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -85,6 +85,10 @@ MAX_DELTA = float(os.getenv("MAX_DELTA", "0.65"))
 MAX_SPREAD_RS = float(os.getenv("MAX_SPREAD_RS", "1.50"))
 HEALTH_JOURNAL_CSV = os.path.join(DATA_DIR, "health_gate_journal.csv")
 
+# Rate-limit / quota protection (FYERS Standard Plan: 5,000 req/day)
+MONITOR_POLL_SEC = max(2.0, float(os.getenv("MONITOR_POLL_SEC", "10")))
+DAILY_QUOTA_BACKOFF_SEC = int(os.getenv("DAILY_QUOTA_BACKOFF_SEC", "1800"))
+
 IST = pytz.timezone("Asia/Kolkata")
 
 
@@ -268,6 +272,18 @@ def is_auth_error(resp_or_err) -> bool:
         return code in (401, 403, -99, -15, -16, -17) or "token" in msg or "unauth" in msg
     msg = str(resp_or_err).lower()
     return "401" in msg or "403" in msg or "token" in msg or "unauth" in msg
+
+
+def is_daily_limit_error(resp_or_err) -> bool:
+    """Returns True for FYERS Standard daily quota exhaustion (-360 requests/day)."""
+    msg = str(resp_or_err).lower()
+    return ("-360" in msg or "limit" in msg) and ("requests/day" in msg or "per day" in msg or "5,000" in msg)
+
+
+def is_rate_limit_error(resp_or_err) -> bool:
+    """Returns True for transient FYERS per-second rate limits (-360 requests/second)."""
+    msg = str(resp_or_err).lower()
+    return ("-360" in msg or "requests/second" in msg) and not is_daily_limit_error(resp_or_err)
 
 
 # =====================================================================
@@ -1568,11 +1584,13 @@ def run_bot():
     state = load_bot_state(current_day_str)
     audited_token = None
     last_polled_bar_slot = None
+    daily_quota_alert_date = None
 
     logging.info(
         f"Clean Core v3.3 Booted | Mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
         f"ProfitLocker={'ON' if TRAIL_SL_ENABLED else 'OFF'} | "
         f"HealthGate={'OFF' if not HEALTH_GATE_ENABLED else ('BLOCK' if HEALTH_GATE_BLOCK else 'SHADOW')} | "
+        f"Poll={MONITOR_POLL_SEC:.0f}s | "
         f"JournalBroadcast={'ON' if BROADCAST_ALL_SIGNALS else 'OFF'} | "
         f"StateDate={state['date']} | ActiveTrade={bool(state['active_trade'])} | DailyLocked={state['daily_locked']}"
     )
@@ -1834,17 +1852,32 @@ def run_bot():
                                                 )
                                                 send_telegram(msg)
 
-            time.sleep(2 if state["active_trade"] is not None else 1)
+            time.sleep(MONITOR_POLL_SEC if state["active_trade"] is not None else 1)
 
         except KeyboardInterrupt:
             logging.info("Bot stopped manually by user.")
             break
         except Exception as err:
-            logging.exception(f"Loop error: {err}")
-            if is_auth_error(err):
-                token_mgr.invalidate()
-            send_telegram(f"⚠️ <b>Bot Error:</b> {err}")
-            time.sleep(10)
+            if is_daily_limit_error(err):
+                today_err_str = datetime.now(IST).strftime("%Y-%m-%d")
+                logging.error(f"FYERS daily API quota reached; sleeping {DAILY_QUOTA_BACKOFF_SEC}s: {err}")
+                if daily_quota_alert_date != today_err_str:
+                    daily_quota_alert_date = today_err_str
+                    send_telegram(
+                        f"⛔ <b>FYERS Daily API Quota Reached ({today_err_str})</b>\n"
+                        f"Pausing polls for {DAILY_QUOTA_BACKOFF_SEC // 60} min to stop alert spam.\n"
+                        f"Limit resets next trading day. Monitor poll interval is {MONITOR_POLL_SEC:.0f}s."
+                    )
+                time.sleep(DAILY_QUOTA_BACKOFF_SEC)
+            elif is_rate_limit_error(err):
+                logging.warning(f"FYERS per-second rate limit hit; backing off 5s: {err}")
+                time.sleep(5)
+            else:
+                logging.exception(f"Loop error: {err}")
+                if is_auth_error(err):
+                    token_mgr.invalidate()
+                send_telegram(f"⚠️ <b>Bot Error:</b> {err}")
+                time.sleep(10)
 
 
 def run_cli_audit(days: int, send_tg: bool) -> int:
