@@ -43,6 +43,7 @@ def _load_dotenv_defaults(env_path: str):
 _load_dotenv_defaults(os.path.join(REPO_ROOT, ".env"))
 
 import clean_core_fyers_v3 as bot  # noqa: E402
+import cpr_scanner  # noqa: E402
 
 try:
     from fyers_apiv3 import fyersModel  # noqa: E402
@@ -930,6 +931,156 @@ def print_summary_tables(
     print("=" * 110 + "\n")
 
 
+def _build_daily_cpr_map_from_intraday(df_15m: pd.DataFrame) -> dict[date, dict]:
+    """
+    Aggregate daily H/L/C per trade_date from 15m candles and build strictly prior-day
+    CPR blueprints (zero lookahead: date D only sees completed sessions < D).
+    """
+    tmp = df_15m.copy()
+    tmp["trade_date"] = tmp["dt"].dt.date
+    daily_df = (
+        tmp.groupby("trade_date", as_index=False)
+        .agg(open=("open", "first"), high=("high", "max"), low=("low", "min"), close=("close", "last"))
+        .sort_values("trade_date")
+        .reset_index(drop=True)
+    )
+    cpr_map: dict[date, dict] = {}
+    dates = list(daily_df["trade_date"])
+    for idx in range(1, len(dates)):
+        target_d = dates[idx]
+        # Pass strictly completed prior rows (iloc[:idx]) so target_d can never see its own H/L/C
+        cpr_map[target_d] = cpr_scanner.build_cpr_blueprint(daily_df.iloc[:idx], target_date=target_d)
+    return cpr_map
+
+
+def _nearest_basic_obstacle_pts(spot_entry: float, side: str, daily_cpr: dict) -> float | None:
+    """Nearest opposing basic pivot obstacle among PDH/R1 (CE) or PDL/S1 (PE)."""
+    spot = float(spot_entry)
+    if side == "CE":
+        candidates = [float(daily_cpr[k]) - spot for k in ("pdh", "r1") if float(daily_cpr[k]) > spot]
+    else:
+        candidates = [spot - float(daily_cpr[k]) for k in ("pdl", "s1") if float(daily_cpr[k]) < spot]
+    return min(candidates) if candidates else None
+
+
+def run_cpr_comparison(
+    datasets: dict[str, dict[int, pd.DataFrame]],
+    out_dir: str = BACKTEST_DIR,
+) -> pd.DataFrame:
+    """
+    Compare NIFTY & SENSEX 15m_Pure v3.2 (Max 1/Day, Test-B) across CPR filters and perform
+    the 0.50 / 0.75 / 1.00 * ATR obstacle plateau robustness check (0 API calls).
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    rows: list[dict] = []
+
+    for sym, frames in datasets.items():
+        df_15m = frames[15]
+        ind_15m = bot.prepare_indicators(df_15m.reset_index(drop=True))
+        base_sigs = precompute_mode_signals("15m_Pure", ind_15m)
+        cpr_map = _build_daily_cpr_map_from_intraday(df_15m)
+
+        dates = sorted(set(ind_15m["dt"].dt.date))
+        split_date = None
+        if len(dates) >= 2:
+            split_idx = max(1, min(len(dates) - 1, int(round(len(dates) * 0.67))))
+            split_date = dates[split_idx - 1]
+
+        def filter_signals(predicate) -> list[dict | None]:
+            out = [None] * len(base_sigs)
+            for idx, sig in enumerate(base_sigs):
+                if sig is None:
+                    continue
+                t_date = ind_15m.iloc[idx]["dt"].date()
+                bp = cpr_map.get(t_date)
+                if predicate(sig, bp):
+                    out[idx] = sig
+            return out
+
+        def make_obstacle_pred(mult: float):
+            def _pred(sig, bp):
+                if bp is None:
+                    return True
+                dist = _nearest_basic_obstacle_pts(sig["spot_entry"], sig["side"], bp["daily"])
+                if dist is None or sig["atr"] <= 0:
+                    return True
+                return dist >= mult * sig["atr"]
+            return _pred
+
+        variants = [
+            ("Baseline (No CPR)", lambda s, bp: True),
+            ("Skip INSIDE_CPR", lambda s, bp: (bp is None) or not (bp["daily"]["bc"] <= s["spot_entry"] <= bp["daily"]["tc"])),
+            ("Skip WIDE CPR", lambda s, bp: (bp is None) or (bp["width_label"] != "WIDE")),
+            ("Skip Obstacle < 0.50*ATR", make_obstacle_pred(0.50)),
+            ("Skip Obstacle < 0.75*ATR", make_obstacle_pred(0.75)),
+            ("Skip Obstacle < 1.00*ATR", make_obstacle_pred(1.00)),
+            (
+                "NARROW/NORMAL + Outside CPR",
+                lambda s, bp: (bp is not None)
+                and (bp["width_label"] in ("NARROW", "NORMAL"))
+                and not (bp["daily"]["bc"] <= s["spot_entry"] <= bp["daily"]["tc"]),
+            ),
+        ]
+
+        sym_results: list[dict] = []
+        for label, pred in variants:
+            sigs = base_sigs if label.startswith("Baseline") else filter_signals(pred)
+            trades = simulate_trades(
+                ind_df=ind_15m,
+                signals=sigs,
+                tf_minutes=15,
+                use_profit_locker=False,
+                max_one_per_day=True,
+                allowed_weekdays={0, 1, 3, 4},
+            )
+            m = compute_trade_metrics(trades, sym)
+            wf = compute_walk_forward_stats(trades, sym, split_date, cost_mode="single")
+            sym_results.append(
+                {
+                    "Symbol": sym,
+                    "Filter": label,
+                    "Trades": m["Trades"],
+                    "Win%": m["Win%"],
+                    "Net PF": m["Net PF (1-Strike)"],
+                    "Est Net ₹ (1-Lot)": m["Est Net ₹ (1-Lot)"],
+                    "Max DD (Pts)": m["Max DD (Pts)"],
+                    "Return/DD": m["Return/DD"],
+                    "IS Net PF": wf["IS Net PF"],
+                    "OOS Net PF": wf["OOS Net PF"],
+                    "Plateau Verdict": "-",
+                }
+            )
+
+        base_row = sym_results[0]
+        obs_rows = [r for r in sym_results if r["Filter"].startswith("Skip Obstacle")]
+        plateau_ok = all(
+            (r["Net PF"] > base_row["Net PF"]) and (r["OOS Net PF"] > base_row["OOS Net PF"])
+            for r in obs_rows
+        )
+        verdict = "✅ ROBUST" if plateau_ok else "⚠️ OVERFIT RISK"
+        for r in obs_rows:
+            r["Plateau Verdict"] = verdict
+        rows.extend(sym_results)
+
+    cpr_df = pd.DataFrame(rows)
+    md_path = os.path.join(out_dir, "cpr_comparison.md")
+    sections = [
+        "# CPR Filter & Obstacle Plateau Comparison (`15m_Pure v3.2, Max 1/Day, Test-B`)",
+        "",
+        f"Generated: `{datetime.now(bot.IST).strftime('%Y-%m-%d %H:%M:%S IST')}`",
+        "",
+        "## Rules",
+        "- Daily `H/L/C` aggregated from cached `15m` CSVs and strictly shifted by 1 completed day (zero lookahead).",
+        "- Obstacle Plateau Verdict is `✅ ROBUST` **only** if `0.50*ATR`, `0.75*ATR`, and `1.00*ATR` all beat Baseline on both `Net PF` and `OOS Net PF` (67%/33% split).",
+        "",
+        _df_to_markdown_table(cpr_df),
+        "",
+    ]
+    with open(md_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(sections))
+    return cpr_df
+
+
 def parse_args():
     parser = argparse.ArgumentParser(
         description="Clean Core Historical Data Downloader & Comparative Backtest Lab"
@@ -943,6 +1094,11 @@ def parse_args():
         choices=["single", "basket", "both"],
         default="both",
         help="Cost drag mode to display (single, basket, both)",
+    )
+    parser.add_argument(
+        "--compare-cpr",
+        action="store_true",
+        help="Run offline CPR filter & obstacle plateau comparison from cached 15m CSVs",
     )
     return parser.parse_args()
 
@@ -958,6 +1114,25 @@ def main() -> int:
         return 1
 
     os.makedirs(BACKTEST_DIR, exist_ok=True)
+
+    if args.compare_cpr:
+        cpr_datasets: dict[str, dict[int, pd.DataFrame]] = {}
+        for sym in symbols:
+            try:
+                cpr_datasets[sym] = {15: load_cached_candles(sym, 15)}
+            except FileNotFoundError as exc:
+                logging.error(f"{exc} (download 15m CSVs first)")
+        if not cpr_datasets:
+            logging.error("No cached 15m datasets loaded for --compare-cpr. Exiting.")
+            return 1
+        cpr_df = run_cpr_comparison(cpr_datasets, out_dir=BACKTEST_DIR)
+        print("\n" + "=" * 110)
+        print("CPR FILTER & OBSTACLE PLATEAU COMPARISON (15m_Pure v3.2, Max 1/Day, Test-B)")
+        print("=" * 110)
+        print(cpr_df.to_string(index=False))
+        print("=" * 110 + "\n")
+        logging.info(f"CPR comparison written to {os.path.join(BACKTEST_DIR, 'cpr_comparison.md')}")
+        return 0
 
     need_download = False
     if not args.skip_download:

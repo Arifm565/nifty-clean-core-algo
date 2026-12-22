@@ -26,6 +26,11 @@ import pytz
 import requests
 from fyers_apiv3 import fyersModel
 
+_THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _THIS_DIR not in sys.path:
+    sys.path.insert(0, _THIS_DIR)
+import cpr_scanner  # noqa: E402
+
 # =====================================================================
 # 1. CONFIGURATION
 # =====================================================================
@@ -88,6 +93,14 @@ HEALTH_JOURNAL_CSV = os.path.join(DATA_DIR, "health_gate_journal.csv")
 # Rate-limit / quota protection (FYERS Standard Plan: 5,000 req/day)
 MONITOR_POLL_SEC = max(2.0, float(os.getenv("MONITOR_POLL_SEC", "10")))
 DAILY_QUOTA_BACKOFF_SEC = int(os.getenv("DAILY_QUOTA_BACKOFF_SEC", "1800"))
+
+# CPR Scanner / Gate #2 - Shadow Mode by default
+CPR_SCANNER_ENABLED = os.getenv("CPR_SCANNER_ENABLED", "true").strip().lower() == "true"
+CPR_GATE_BLOCK = os.getenv("CPR_GATE_BLOCK", "false").strip().lower() == "true"
+CPR_SYMBOLS = [s.strip() for s in os.getenv("CPR_SYMBOLS", "NSE:NIFTY50-INDEX,BSE:SENSEX-INDEX").split(",") if s.strip()]
+CPR_BLUEPRINT_HOUR = int(os.getenv("CPR_BLUEPRINT_HOUR", "9"))
+CPR_BLUEPRINT_MINUTE = int(os.getenv("CPR_BLUEPRINT_MINUTE", "10"))
+CPR_MIN_OBSTACLE_ATR = float(os.getenv("CPR_MIN_OBSTACLE_ATR", "0.75"))
 
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -165,6 +178,8 @@ def load_bot_state(today_str: str) -> dict:
             "daily_locked": bool(saved.get("daily_locked", False)),
             "last_checked_bar": saved.get("last_checked_bar"),
             "last_journal_bar": saved.get("last_journal_bar"),
+            "last_cpr_date": saved.get("last_cpr_date"),
+            "cpr_blueprints": saved.get("cpr_blueprints") if isinstance(saved.get("cpr_blueprints"), dict) else {},
         }
     fresh = {
         "date": today_str,
@@ -172,6 +187,8 @@ def load_bot_state(today_str: str) -> dict:
         "daily_locked": False,
         "last_checked_bar": None,
         "last_journal_bar": None,
+        "last_cpr_date": None,
+        "cpr_blueprints": {},
     }
     atomic_write_json(STATE_PATH, fresh)
     return fresh
@@ -865,6 +882,36 @@ def _json_safe_metrics(metrics: dict | None) -> dict:
     return out
 
 
+HEALTH_JOURNAL_HEADERS = [
+    "timestamp", "event", "side", "opt_symbol", "opt_entry", "exit_reason", "gross_pnl_rs",
+    "oc_health", "greek_health", "health_reasons",
+    "pcr", "oi_wall_oichp", "vix_chp", "spread", "delta", "theta", "theta_pct_day", "iv", "gamma", "vega",
+    "cpr_status", "cpr_width_label", "cpr_relation", "cpr_obstacle_pts",
+]
+
+
+def _ensure_journal_csv_schema(csv_path: str, headers: list[str]):
+    """Safely upgrades an existing ae21cef health_gate_journal.csv header without losing prior rows."""
+    if not os.path.exists(csv_path):
+        return
+    with open(csv_path, "r", encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        existing_headers = reader.fieldnames or []
+        if existing_headers == headers:
+            return
+        old_rows = list(reader)
+
+    tmp_path = f"{csv_path}.tmp.{os.getpid()}"
+    with open(tmp_path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=headers)
+        writer.writeheader()
+        for r in old_rows:
+            writer.writerow({col: r.get(col, "") for col in headers})
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp_path, csv_path)
+
+
 def append_health_journal_csv(
     event: str,
     side: str,
@@ -876,17 +923,17 @@ def append_health_journal_csv(
     metrics: dict | None,
     exit_reason: str = "",
     gross_pnl_rs: float | None = None,
+    cpr_status: str = "",
+    cpr_width_label: str = "",
+    cpr_relation: str = "",
+    cpr_obstacle_pts: float | None = None,
 ):
-    """Appends a Buyer Health Gate audit row to data/health_gate_journal.csv."""
+    """Appends a Buyer Health Gate + CPR Gate audit row to data/health_gate_journal.csv."""
     try:
         os.makedirs(os.path.dirname(HEALTH_JOURNAL_CSV), exist_ok=True)
+        _ensure_journal_csv_schema(HEALTH_JOURNAL_CSV, HEALTH_JOURNAL_HEADERS)
         file_exists = os.path.exists(HEALTH_JOURNAL_CSV)
         m = metrics or {}
-        headers = [
-            "timestamp", "event", "side", "opt_symbol", "opt_entry", "exit_reason", "gross_pnl_rs",
-            "oc_health", "greek_health", "health_reasons",
-            "pcr", "oi_wall_oichp", "vix_chp", "spread", "delta", "theta", "theta_pct_day", "iv", "gamma", "vega",
-        ]
         row = {
             "timestamp": datetime.now(IST).strftime("%Y-%m-%d %H:%M:%S IST"),
             "event": event,
@@ -908,9 +955,13 @@ def append_health_journal_csv(
             "iv": "" if m.get("iv") is None else m.get("iv"),
             "gamma": "" if m.get("gamma") is None else m.get("gamma"),
             "vega": "" if m.get("vega") is None else m.get("vega"),
+            "cpr_status": cpr_status,
+            "cpr_width_label": cpr_width_label,
+            "cpr_relation": cpr_relation,
+            "cpr_obstacle_pts": "" if cpr_obstacle_pts is None else cpr_obstacle_pts,
         }
         with open(HEALTH_JOURNAL_CSV, "a", newline="", encoding="utf-8") as fh:
-            writer = csv.DictWriter(fh, fieldnames=headers)
+            writer = csv.DictWriter(fh, fieldnames=HEALTH_JOURNAL_HEADERS)
             if not file_exists:
                 writer.writeheader()
             writer.writerow(row)
@@ -954,7 +1005,21 @@ def _format_health_block(oc_status: str, greek_status: str, reasons: list[str], 
     return "\n".join(lines)
 
 
-def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime) -> tuple[str | None, tuple | None]:
+def _format_cpr_context_line(cpr_status: str, cpr_reasons: list[str], cpr_metrics: dict) -> str:
+    icon = "🟢" if cpr_status.startswith("GREEN") else ("🔴" if cpr_status.startswith("RED") else "🟡")
+    short_lbl = cpr_status.split(" ", 1)[1].strip("()") if " " in cpr_status else cpr_status
+    w_lbl = cpr_metrics.get("width_label", "UNKNOWN")
+    rel = cpr_metrics.get("relation", "UNKNOWN")
+    obs_pts = cpr_metrics.get("nearest_obstacle_pts")
+    obs_name = cpr_metrics.get("nearest_obstacle_name")
+    obs_str = f"{obs_name} ({obs_pts:.1f}pt)" if obs_name and obs_pts is not None else "None"
+    line = f"\nCPR Context: {icon} {short_lbl} | Width: {w_lbl} | Rel: {rel} | Obstacle: {obs_str}"
+    if cpr_reasons:
+        line += f"\nCPR Note: {'; '.join(cpr_reasons)}"
+    return line
+
+
+def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime) -> tuple[str | None, tuple | None, tuple | None]:
     """Formats and sends an All-Signal Trade Setup Journal card to Telegram (read-only)."""
     side = bar_ev["raw_signal"]
     bar_dt = bar_ev["bar_dt"]
@@ -983,6 +1048,23 @@ def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime) -> tu
     except Exception as exc:
         logging.warning(f"Journal option lookup failed for {side}: {exc}")
 
+    cpr_result = None
+    cpr_block = ""
+    cpr_status, cpr_width_label, cpr_relation, cpr_obstacle_pts = "", "", "", None
+    nifty_bp = (state.get("cpr_blueprints") or {}).get(SPOT_SYMBOL)
+    if CPR_SCANNER_ENABLED and nifty_bp:
+        cpr_result = cpr_scanner.evaluate_cpr_context(
+            spot_entry, side, atr, nifty_bp, min_obstacle_atr=CPR_MIN_OBSTACLE_ATR
+        )
+        cpr_status, cpr_reasons, cpr_metrics = cpr_result
+        cpr_width_label = str(cpr_metrics.get("width_label", ""))
+        cpr_relation = str(cpr_metrics.get("relation", ""))
+        cpr_obstacle_pts = cpr_metrics.get("nearest_obstacle_pts")
+        cpr_block = _format_cpr_context_line(cpr_status, cpr_reasons, cpr_metrics)
+        logging.info(
+            f"[CPRGate] {SPOT_SYMBOL} {side} | Status={cpr_status} | Width={cpr_width_label} | Rel={cpr_relation} | Obs={cpr_obstacle_pts}"
+        )
+
     health_result = None
     health_block = ""
     if HEALTH_GATE_ENABLED and opt_symbol:
@@ -1001,6 +1083,10 @@ def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime) -> tu
             greek_health=greek_status,
             health_reasons=h_reasons,
             metrics=h_metrics,
+            cpr_status=cpr_status,
+            cpr_width_label=cpr_width_label,
+            cpr_relation=cpr_relation,
+            cpr_obstacle_pts=cpr_obstacle_pts,
         )
 
     spot_sl_diff = spot_sl - spot_entry
@@ -1037,12 +1123,13 @@ def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime) -> tu
         f"🔴 Spot SL: {spot_sl:,.1f} ({spot_sl_diff:+.1f} pt)\n"
         f"🟢 Spot TP: {spot_tp:,.1f} ({spot_tp_diff:+.1f} pt)"
         f"{health_block}"
+        f"{cpr_block}"
     )
     logging.info(
         f"Journal Card Sent: BUY {side} | {opt_symbol or 'N/A'} @ ₹{opt_ltp if opt_ltp is not None else 0:.2f} | {status_tag}"
     )
     send_telegram(msg)
-    return opt_symbol, health_result
+    return opt_symbol, health_result, cpr_result
 
 
 # =====================================================================
@@ -1590,6 +1677,7 @@ def run_bot():
         f"Clean Core v3.3 Booted | Mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
         f"ProfitLocker={'ON' if TRAIL_SL_ENABLED else 'OFF'} | "
         f"HealthGate={'OFF' if not HEALTH_GATE_ENABLED else ('BLOCK' if HEALTH_GATE_BLOCK else 'SHADOW')} | "
+        f"CPRGate={'OFF' if not CPR_SCANNER_ENABLED else ('BLOCK' if CPR_GATE_BLOCK else 'SHADOW')} | "
         f"Poll={MONITOR_POLL_SEC:.0f}s | "
         f"JournalBroadcast={'ON' if BROADCAST_ALL_SIGNALS else 'OFF'} | "
         f"StateDate={state['date']} | ActiveTrade={bool(state['active_trade'])} | DailyLocked={state['daily_locked']}"
@@ -1607,6 +1695,8 @@ def run_bot():
                     "daily_locked": False,
                     "last_checked_bar": None,
                     "last_journal_bar": None,
+                    "last_cpr_date": None,
+                    "cpr_blueprints": {},
                 }
                 last_polled_bar_slot = None
                 save_bot_state(state)
@@ -1624,6 +1714,33 @@ def run_bot():
                     audit_recent_signals(fyers, days=1, send_tg=False)
                 except Exception as audit_err:
                     logging.warning(f"Startup signal audit failed (non-fatal): {audit_err}")
+
+            # Pre-market 09:10 IST CPR Blueprint (once/day Mon-Fri, honors -360 daily circuit breaker)
+            after_cpr_time = (now.hour > CPR_BLUEPRINT_HOUR) or (
+                now.hour == CPR_BLUEPRINT_HOUR and now.minute >= CPR_BLUEPRINT_MINUTE
+            )
+            if CPR_SCANNER_ENABLED and (now.weekday() <= 4) and after_cpr_time and (state.get("last_cpr_date") != today_str):
+                blueprints: dict = {}
+                cards: list[str] = []
+                for idx_sym, cpr_sym in enumerate(CPR_SYMBOLS):
+                    if idx_sym > 0:
+                        time.sleep(0.35)
+                    try:
+                        ddf = cpr_scanner.fetch_daily_candles(fyers, cpr_sym, days=90)
+                        bp = cpr_scanner.build_cpr_blueprint(ddf, target_date=now.date())
+                        blueprints[cpr_sym] = bp
+                        cards.append(cpr_scanner.format_cpr_blueprint_card(cpr_sym, bp))
+                    except Exception as cpr_err:
+                        if is_daily_limit_error(cpr_err):
+                            raise
+                        logging.warning(f"CPR blueprint fetch failed for {cpr_sym}: {cpr_err}")
+                if blueprints:
+                    state["cpr_blueprints"] = blueprints
+                    state["last_cpr_date"] = today_str
+                    save_bot_state(state)
+                    header = f"🌅 <b>{CPR_BLUEPRINT_HOUR:02d}:{CPR_BLUEPRINT_MINUTE:02d} IST CPR BLUEPRINT ({today_str})</b>"
+                    send_telegram(f"{header}\n\n" + "\n\n".join(cards))
+                    logging.info(f"CPR Blueprint sent and cached for {sorted(blueprints.keys())}")
 
             # Sleep outside market hours unless an active trade still needs monitoring
             if state["active_trade"] is None and (
@@ -1728,6 +1845,10 @@ def run_bot():
                         metrics=active_trade.get("health_metrics", {}),
                         exit_reason=exit_reason,
                         gross_pnl_rs=realized_pnl,
+                        cpr_status=active_trade.get("cpr_status", ""),
+                        cpr_width_label=active_trade.get("cpr_width_label", ""),
+                        cpr_relation=active_trade.get("cpr_relation", ""),
+                        cpr_obstacle_pts=active_trade.get("cpr_obstacle_pts"),
                     )
 
                     if "SL" in exit_reason or "CAP" in exit_reason:
@@ -1780,10 +1901,10 @@ def run_bot():
                             else:
                                 logging.info(f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | Signal: NONE (Warmup)")
 
-                            journal_opt_sym, journal_health = None, None
+                            journal_opt_sym, journal_health, journal_cpr = None, None, None
                             if need_journal:
                                 if bar_ev and bar_ev["raw_signal"] in ("CE", "PE"):
-                                    journal_opt_sym, journal_health = send_journal_card(fyers, bar_ev, state, now)
+                                    journal_opt_sym, journal_health, journal_cpr = send_journal_card(fyers, bar_ev, state, now)
                                 state["last_journal_bar"] = latest_bar_iso
                                 save_bot_state(state)
 
@@ -1797,7 +1918,8 @@ def run_bot():
                                     )
                                     if opt_symbol and opt_ltp is not None:
                                         oc_health, greek_health, h_reasons, h_metrics = "SKIPPED", "SKIPPED", [], {}
-                                        blocked_by_health = False
+                                        cpr_status, cpr_width_label, cpr_relation, cpr_obstacle_pts = "", "", "", None
+                                        blocked_by_gate = False
                                         if HEALTH_GATE_ENABLED:
                                             if journal_health is not None and journal_opt_sym == opt_symbol:
                                                 oc_health, greek_health, h_reasons, h_metrics = journal_health
@@ -1809,7 +1931,7 @@ def run_bot():
                                                     f"[BuyerHealth] {opt_symbol} | OC={oc_health} | Greeks={greek_health} | Reasons={h_reasons}"
                                                 )
                                             if HEALTH_GATE_BLOCK and (oc_health == "UNHEALTHY" or greek_health == "UNHEALTHY"):
-                                                blocked_by_health = True
+                                                blocked_by_gate = True
                                                 logging.warning(
                                                     f"Trade BLOCKED by Buyer Health Gate: {opt_symbol} | {h_reasons}"
                                                 )
@@ -1820,7 +1942,33 @@ def run_bot():
                                                     f"Reason(s): {'; '.join(h_reasons)}"
                                                 )
 
-                                        if not blocked_by_health:
+                                        nifty_bp = (state.get("cpr_blueprints") or {}).get(SPOT_SYMBOL)
+                                        if CPR_SCANNER_ENABLED and nifty_bp:
+                                            if journal_cpr is not None:
+                                                cpr_status, cpr_reasons, cpr_metrics = journal_cpr
+                                            else:
+                                                cpr_status, cpr_reasons, cpr_metrics = cpr_scanner.evaluate_cpr_context(
+                                                    signal["spot_entry"], signal["side"], signal["atr"], nifty_bp, min_obstacle_atr=CPR_MIN_OBSTACLE_ATR
+                                                )
+                                                logging.info(
+                                                    f"[CPRGate] {SPOT_SYMBOL} {signal['side']} | Status={cpr_status} | Reasons={cpr_reasons}"
+                                                )
+                                            cpr_width_label = str(cpr_metrics.get("width_label", ""))
+                                            cpr_relation = str(cpr_metrics.get("relation", ""))
+                                            cpr_obstacle_pts = cpr_metrics.get("nearest_obstacle_pts")
+                                            if (not blocked_by_gate) and CPR_GATE_BLOCK and cpr_status == "RED (INSIDE_CPR)":
+                                                blocked_by_gate = True
+                                                logging.warning(
+                                                    f"Trade BLOCKED by CPR Gate: {opt_symbol} | {cpr_status} | {cpr_reasons}"
+                                                )
+                                                send_telegram(
+                                                    f"⛔ <b>Trade Blocked (CPR Gate)</b>\n"
+                                                    f"<code>{opt_symbol}</code>\n"
+                                                    f"Status: {cpr_status}\n"
+                                                    f"Reason(s): {'; '.join(cpr_reasons)}"
+                                                )
+
+                                        if not blocked_by_gate:
                                             filled, entry_px = execute_verified_entry(
                                                 fyers, opt_symbol, ORDER_QTY, opt_ltp, f"CCV32_{signal['side']}"
                                             )
@@ -1840,6 +1988,10 @@ def run_bot():
                                                     "greek_health": greek_health,
                                                     "health_reasons": h_reasons,
                                                     "health_metrics": _json_safe_metrics(h_metrics),
+                                                    "cpr_status": cpr_status,
+                                                    "cpr_width_label": cpr_width_label,
+                                                    "cpr_relation": cpr_relation,
+                                                    "cpr_obstacle_pts": cpr_obstacle_pts,
                                                 }
                                                 save_bot_state(state)
                                                 msg = (
@@ -1849,6 +2001,7 @@ def run_bot():
                                                     f"Spot Entry: {signal['spot_entry']:.1f} | ATR: {signal['atr']:.1f}\n"
                                                     f"Spot SL: {signal['spot_sl']:.1f} | Spot TP: {signal['spot_tp']:.1f}\n"
                                                     f"Buyer Health: OC={oc_health} | Greeks={greek_health}"
+                                                    + (f"\nCPR: {cpr_status}" if cpr_status else "")
                                                 )
                                                 send_telegram(msg)
 
