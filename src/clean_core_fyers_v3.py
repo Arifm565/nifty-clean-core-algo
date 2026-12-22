@@ -102,6 +102,14 @@ CPR_BLUEPRINT_HOUR = int(os.getenv("CPR_BLUEPRINT_HOUR", "9"))
 CPR_BLUEPRINT_MINUTE = int(os.getenv("CPR_BLUEPRINT_MINUTE", "10"))
 CPR_MIN_OBSTACLE_ATR = float(os.getenv("CPR_MIN_OBSTACLE_ATR", "0.75"))
 
+# Read-only 10:55 AM Option Chain Weather Card (reuses MAX_THETA_PCT_DAY)
+WEATHER_CARD_ENABLED = os.getenv("WEATHER_CARD_ENABLED", "true").strip().lower() == "true"
+WEATHER_CARD_HOUR = int(os.getenv("WEATHER_CARD_HOUR", "10"))
+WEATHER_CARD_MINUTE = int(os.getenv("WEATHER_CARD_MINUTE", "55"))
+WEATHER_MIN_WALL_ROOM_PTS = float(os.getenv("WEATHER_MIN_WALL_ROOM_PTS", "150.0"))
+WEATHER_CAUTIOUS_ROOM_PTS = float(os.getenv("WEATHER_CAUTIOUS_ROOM_PTS", "250.0"))
+WEATHER_IV_CRUSH_VIX_CHP = float(os.getenv("WEATHER_IV_CRUSH_VIX_CHP", "-8.0"))
+
 IST = pytz.timezone("Asia/Kolkata")
 
 
@@ -180,6 +188,8 @@ def load_bot_state(today_str: str) -> dict:
             "last_journal_bar": saved.get("last_journal_bar"),
             "last_cpr_date": saved.get("last_cpr_date"),
             "cpr_blueprints": saved.get("cpr_blueprints") if isinstance(saved.get("cpr_blueprints"), dict) else {},
+            "last_weather_date": saved.get("last_weather_date"),
+            "last_weather_regime": saved.get("last_weather_regime"),
         }
     fresh = {
         "date": today_str,
@@ -189,6 +199,8 @@ def load_bot_state(today_str: str) -> dict:
         "last_journal_bar": None,
         "last_cpr_date": None,
         "cpr_blueprints": {},
+        "last_weather_date": None,
+        "last_weather_regime": None,
     }
     atomic_write_json(STATE_PATH, fresh)
     return fresh
@@ -566,29 +578,50 @@ def evaluate_trailing_sl(
 # =====================================================================
 # 5. SMART OPTION CHAIN SELECTOR (STRICT BUDGET GUARD + TUE ROLLOVER)
 # =====================================================================
-def _fetch_full_option_chain_with_expiry(fyers, ref_date=None) -> tuple[list[dict], str]:
-    """Fetches FYERS Option Chain v3 contracts applying Tuesday next-week expiry rollover."""
+def _fetch_option_chain_resp_with_expiry(
+    fyers,
+    ref_date=None,
+    strikecount: int = 10,
+    include_greeks: bool = False,
+) -> tuple[dict, str, str]:
+    """Fetches FYERS Option Chain v3 response applying Tuesday next-week expiry rollover."""
     check_date = ref_date or datetime.now(IST)
     is_tuesday = (check_date.weekday() == 1)
 
-    base_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 10, "timestamp": ""})
-    if base_resp.get("s") != "ok":
+    req_data = {"symbol": SPOT_SYMBOL, "strikecount": strikecount, "timestamp": ""}
+    if include_greeks:
+        req_data["greeks"] = "1"
+
+    base_resp = fyers.optionchain(data=req_data)
+    if not isinstance(base_resp, dict) or base_resp.get("s") != "ok":
         raise RuntimeError(f"Option Chain API error: {base_resp}")
 
-    expiries = base_resp["data"].get("expiryData", [])
-    chain = base_resp["data"].get("optionsChain", [])
+    active_resp = base_resp
+    expiries = base_resp.get("data", {}).get("expiryData", [])
     expiry_epoch = str(expiries[0]["expiry"]) if expiries and "expiry" in expiries[0] else ""
+    expiry_label = str(expiries[0]["date"]) if expiries and "date" in expiries[0] else "N/A"
 
     if is_tuesday and len(expiries) >= 2:
         next_exp_ts = str(expiries[1]["expiry"])
-        logging.info(f"Tuesday Expiry Protection: Switching to Next Week Expiry ({expiries[1]['date']})")
+        next_exp_lbl = str(expiries[1].get("date", "N/A"))
+        logging.info(f"Tuesday Expiry Protection: Switching to Next Week Expiry ({next_exp_lbl})")
         time.sleep(0.35)
-        nw_resp = fyers.optionchain(data={"symbol": SPOT_SYMBOL, "strikecount": 10, "timestamp": next_exp_ts})
-        if nw_resp.get("s") == "ok":
-            chain = nw_resp["data"].get("optionsChain", [])
+        nw_req = {"symbol": SPOT_SYMBOL, "strikecount": strikecount, "timestamp": next_exp_ts}
+        if include_greeks:
+            nw_req["greeks"] = "1"
+        nw_resp = fyers.optionchain(data=nw_req)
+        if isinstance(nw_resp, dict) and nw_resp.get("s") == "ok":
+            active_resp = nw_resp
             expiry_epoch = next_exp_ts
+            expiry_label = next_exp_lbl
 
-    return chain, expiry_epoch
+    return active_resp, expiry_epoch, expiry_label
+
+
+def _fetch_full_option_chain_with_expiry(fyers, ref_date=None) -> tuple[list[dict], str]:
+    """Fetches FYERS Option Chain v3 contracts applying Tuesday next-week expiry rollover."""
+    resp, expiry_epoch, _ = _fetch_option_chain_resp_with_expiry(fyers, ref_date=ref_date, strikecount=10, include_greeks=False)
+    return resp.get("data", {}).get("optionsChain", []), expiry_epoch
 
 
 def _fetch_full_option_chain(fyers, ref_date=None) -> list[dict]:
@@ -1003,6 +1036,290 @@ def _format_health_block(oc_status: str, greek_status: str, reasons: list[str], 
     if reasons:
         lines.append(f"Reason(s): {'; '.join(reasons)}")
     return "\n".join(lines)
+
+
+def _extract_atm_leg(item: dict | None) -> dict:
+    if not item:
+        return {"ltp": None, "delta": None, "gamma": None, "theta": None, "vega": None, "iv": None, "theta_pct_day": None}
+    ltp = _safe_float(item.get("ltp"))
+    delta = _extract_greek(item, "delta")
+    gamma = _extract_greek(item, "gamma")
+    theta = _extract_greek(item, "theta")
+    vega = _extract_greek(item, "vega")
+    iv = _extract_greek(item, "iv")
+    theta_pct_day = (abs(theta) / ltp) if (theta is not None and ltp is not None and ltp > 0) else None
+    return {
+        "ltp": ltp,
+        "delta": delta,
+        "gamma": gamma,
+        "theta": theta,
+        "vega": vega,
+        "iv": iv,
+        "theta_pct_day": round(theta_pct_day, 4) if theta_pct_day is not None else None,
+    }
+
+
+def build_option_chain_weather(
+    chain_resp: dict,
+    spot_fallback: float | None = None,
+    min_wall_room_pts: float = 150.0,
+    cautious_room_pts: float = 250.0,
+    max_theta_pct_day: float = 0.25,
+    iv_crush_vix_chp: float = -8.0,
+) -> dict:
+    """
+    Build a read-only Option Chain Weather summary dict from FYERS v3 options-chain-v3 (greeks="1").
+    Pure function (zero network calls).
+    """
+    oc_data = chain_resp.get("data", {}) if isinstance(chain_resp, dict) and isinstance(chain_resp.get("data"), dict) else {}
+    chain = oc_data.get("optionsChain", []) or []
+
+    # Spot from underlying row (strike_price == -1) or fallback
+    spot = None
+    for row in chain:
+        if _safe_float(row.get("strike_price")) == -1.0:
+            spot = _safe_float(row.get("ltp"))
+            break
+    if spot is None:
+        spot = _safe_float(spot_fallback)
+
+    # India VIX (FYERS v3 schema uses ltpchp; fallback to chp)
+    vix_data = oc_data.get("indiavixData") if isinstance(oc_data.get("indiavixData"), dict) else {}
+    vix_ltp = _safe_float(vix_data.get("ltp"))
+    vix_chp = _safe_float(vix_data.get("ltpchp"))
+    if vix_chp is None:
+        vix_chp = _safe_float(vix_data.get("chp"))
+
+    # Overall OI & safe PCR (never emit misleading 0.0 when callOi <= 0 or missing)
+    call_oi = _safe_float(oc_data.get("callOi"))
+    put_oi = _safe_float(oc_data.get("putOi"))
+    if call_oi is None:
+        ce_ois = [_safe_float(x.get("oi")) for x in chain if x.get("option_type") == "CE" and _safe_float(x.get("oi")) is not None]
+        call_oi = sum(ce_ois) if ce_ois else None
+    if put_oi is None:
+        pe_ois = [_safe_float(x.get("oi")) for x in chain if x.get("option_type") == "PE" and _safe_float(x.get("oi")) is not None]
+        put_oi = sum(pe_ois) if pe_ois else None
+
+    pcr = round(put_oi / call_oi, 2) if (call_oi is not None and call_oi > 0 and put_oi is not None) else None
+
+    # Resistance Wall: highest Call OI among CE rows with strike_price >= spot
+    # Support Wall: highest Put OI among PE rows with strike_price <= spot
+    ce_rows = [
+        x for x in chain
+        if x.get("option_type") == "CE"
+        and _safe_float(x.get("strike_price")) is not None
+        and float(x["strike_price"]) > 0
+        and _safe_float(x.get("oi")) is not None
+    ]
+    pe_rows = [
+        x for x in chain
+        if x.get("option_type") == "PE"
+        and _safe_float(x.get("strike_price")) is not None
+        and float(x["strike_price"]) > 0
+        and _safe_float(x.get("oi")) is not None
+    ]
+
+    res_wall = None
+    sup_wall = None
+    if spot is not None:
+        res_candidates = [x for x in ce_rows if float(x["strike_price"]) >= spot]
+        if res_candidates:
+            rw = max(res_candidates, key=lambda x: float(x["oi"]))
+            res_wall = {
+                "strike": float(rw["strike_price"]),
+                "oi": float(rw["oi"]),
+                "oichp": _safe_float(rw.get("oichp")),
+            }
+        sup_candidates = [x for x in pe_rows if float(x["strike_price"]) <= spot]
+        if sup_candidates:
+            sw = max(sup_candidates, key=lambda x: float(x["oi"]))
+            sup_wall = {
+                "strike": float(sw["strike_price"]),
+                "oi": float(sw["oi"]),
+                "oichp": _safe_float(sw.get("oichp")),
+            }
+
+    wall_room_pts = (
+        round(res_wall["strike"] - sup_wall["strike"], 2)
+        if (res_wall is not None and sup_wall is not None)
+        else None
+    )
+
+    # ATM strike, Straddle, Implied Range, and ATM CE/PE Greeks
+    strike_values = sorted({
+        float(x["strike_price"])
+        for x in chain
+        if x.get("option_type") in ("CE", "PE")
+        and _safe_float(x.get("strike_price")) is not None
+        and float(x["strike_price"]) > 0
+    })
+    atm_strike = min(strike_values, key=lambda k: abs(k - spot)) if (spot is not None and strike_values) else None
+
+    atm_ce_row = next((x for x in chain if x.get("option_type") == "CE" and _safe_float(x.get("strike_price")) == atm_strike), None) if atm_strike is not None else None
+    atm_pe_row = next((x for x in chain if x.get("option_type") == "PE" and _safe_float(x.get("strike_price")) == atm_strike), None) if atm_strike is not None else None
+
+    atm_ce = _extract_atm_leg(atm_ce_row)
+    atm_pe = _extract_atm_leg(atm_pe_row)
+
+    straddle = (
+        round(atm_ce["ltp"] + atm_pe["ltp"], 2)
+        if (atm_ce["ltp"] is not None and atm_pe["ltp"] is not None and atm_ce["ltp"] > 0 and atm_pe["ltp"] > 0)
+        else None
+    )
+    implied_low = round(atm_strike - straddle, 2) if (atm_strike is not None and straddle is not None) else None
+    implied_high = round(atm_strike + straddle, 2) if (atm_strike is not None and straddle is not None) else None
+
+    theta_pcts = [v for v in (atm_ce["theta_pct_day"], atm_pe["theta_pct_day"]) if v is not None]
+    max_atm_theta_pct = max(theta_pcts) if theta_pcts else None
+
+    chop_reasons: list[str] = []
+    caution_reasons: list[str] = []
+    if wall_room_pts is not None and wall_room_pts < min_wall_room_pts:
+        chop_reasons.append(f"Tight OI wall room ({wall_room_pts:.0f}pt < {min_wall_room_pts:.0f}pt)")
+    if vix_chp is not None and vix_chp <= iv_crush_vix_chp:
+        chop_reasons.append(f"VIX crush ({vix_chp:+.1f}% <= {iv_crush_vix_chp:.1f}%)")
+
+    if wall_room_pts is not None and wall_room_pts < cautious_room_pts:
+        caution_reasons.append(f"Moderate OI room ({wall_room_pts:.0f}pt < {cautious_room_pts:.0f}pt)")
+    if pcr is not None and (pcr < 0.65 or pcr > 1.50):
+        caution_reasons.append(f"Extreme PCR ({pcr:.2f})")
+    if max_atm_theta_pct is not None and max_atm_theta_pct > max_theta_pct_day:
+        caution_reasons.append(f"High ATM Theta/LTP ({max_atm_theta_pct * 100:.1f}%/d > {max_theta_pct_day * 100:.0f}%)")
+
+    if chop_reasons:
+        regime = "🔴 CHOP-TRAP"
+        reasons = chop_reasons + caution_reasons
+    elif caution_reasons:
+        regime = "🟡 CAUTIOUS"
+        reasons = caution_reasons
+    else:
+        regime = "🟢 CLEAR"
+        reasons = []
+
+    return {
+        "regime": regime,
+        "reasons": reasons,
+        "spot": spot,
+        "vix_ltp": vix_ltp,
+        "vix_chp": vix_chp,
+        "call_oi": call_oi,
+        "put_oi": put_oi,
+        "pcr": pcr,
+        "res_wall": res_wall,
+        "sup_wall": sup_wall,
+        "wall_room_pts": wall_room_pts,
+        "atm_strike": atm_strike,
+        "straddle": straddle,
+        "implied_low": implied_low,
+        "implied_high": implied_high,
+        "atm_ce": atm_ce,
+        "atm_pe": atm_pe,
+        "max_atm_theta_pct": max_atm_theta_pct,
+    }
+
+
+def _fmt_wall(wall: dict | None) -> str:
+    if not wall:
+        return "N/A"
+    oichp_str = f"{wall['oichp']:+.1f}%" if wall.get("oichp") is not None else "N/A"
+    return f"{wall['strike']:,.0f} (OI {wall['oi']:,.0f}, {oichp_str})"
+
+
+def _fmt_atm_greeks(label: str, leg: dict) -> str:
+    d_s = f"{leg['delta']:.2f}" if leg.get("delta") is not None else "N/A"
+    th_s = f"{leg['theta']:.2f}" if leg.get("theta") is not None else "N/A"
+    thp_s = f"{leg['theta_pct_day'] * 100:.1f}%" if leg.get("theta_pct_day") is not None else "N/A"
+    iv_s = f"{leg['iv']:.1f}%" if leg.get("iv") is not None else "N/A"
+    gm_s = f"{leg['gamma']:.5f}" if leg.get("gamma") is not None else "N/A"
+    vg_s = f"{leg['vega']:.2f}" if leg.get("vega") is not None else "N/A"
+    return f"{label}: Δ {d_s} | Θ/d {th_s} | Θ%/d {thp_s} | IV {iv_s} | Γ {gm_s} | Vega {vg_s}"
+
+
+def format_weather_card(weather: dict, expiry_label: str) -> str:
+    """Format the concise HTML Telegram 10:55 AM Option Chain Weather Card."""
+    spot_s = f"{weather['spot']:,.1f}" if weather.get("spot") is not None else "N/A"
+    pcr_s = f"{weather['pcr']:.2f}" if weather.get("pcr") is not None else "N/A"
+    room_s = f"{weather['wall_room_pts']:.0f} pts" if weather.get("wall_room_pts") is not None else "N/A"
+    vix_ltp = weather.get("vix_ltp")
+    vix_chp = weather.get("vix_chp")
+    vix_s = (
+        f"{vix_ltp:.2f} ({vix_chp:+.1f}%)" if (vix_ltp is not None and vix_chp is not None)
+        else (f"{vix_chp:+.1f}%" if vix_chp is not None else "N/A")
+    )
+    if weather.get("straddle") is not None and weather.get("implied_low") is not None and weather.get("implied_high") is not None:
+        straddle_s = f"₹{weather['straddle']:.2f} (Range: {weather['implied_low']:,.0f}–{weather['implied_high']:,.0f})"
+    else:
+        straddle_s = "N/A"
+
+    lines = [
+        "🌤 <b>10:55 AM OPTION CHAIN WEATHER CARD</b>",
+        f"Regime: <b>{weather['regime']}</b>",
+    ]
+    if weather.get("reasons"):
+        lines.append(f"Reason(s): {'; '.join(weather['reasons'])}")
+    lines.extend([
+        f"Spot: <code>{spot_s}</code> | Expiry: <code>{expiry_label}</code>",
+        f"Res Wall (CE OI): {_fmt_wall(weather.get('res_wall'))}",
+        f"Sup Wall (PE OI): {_fmt_wall(weather.get('sup_wall'))}",
+        f"Wall Room: <b>{room_s}</b> | PCR: <b>{pcr_s}</b> | VIX: {vix_s}",
+        f"ATM Straddle: {straddle_s}",
+        _fmt_atm_greeks("ATM CE", weather.get("atm_ce", {})),
+        _fmt_atm_greeks("ATM PE", weather.get("atm_pe", {})),
+        "<i>Read-only pre-window context — does NOT block Test-B.</i>",
+    ])
+    return "\n".join(lines)
+
+
+def maybe_send_weather_card(fyers, state: dict, now_ist: datetime) -> bool:
+    """
+    Once-per-day Mon-Fri scheduler for the 10:55 AM Option Chain Weather Card.
+    Strictly runs inside [WEATHER_CARD_HOUR:WEATHER_CARD_MINUTE, 15:29 IST].
+    Propagates -360 daily quota errors to the bbaa55b circuit breaker.
+    """
+    if not WEATHER_CARD_ENABLED or now_ist.weekday() > 4:
+        return False
+
+    today_str = now_ist.strftime("%Y-%m-%d")
+    if state.get("last_weather_date") == today_str:
+        return False
+
+    cur_min = now_ist.hour * 60 + now_ist.minute
+    start_min = WEATHER_CARD_HOUR * 60 + WEATHER_CARD_MINUTE
+    end_min = 15 * 60 + 29
+    if not (start_min <= cur_min <= end_min):
+        return False
+
+    try:
+        chain_resp, _, expiry_label = _fetch_option_chain_resp_with_expiry(
+            fyers, ref_date=now_ist, strikecount=8, include_greeks=True
+        )
+    except Exception as exc:
+        if is_daily_limit_error(exc):
+            raise
+        logging.warning(f"Option Chain Weather Card fetch failed (skipping today): {exc}")
+        state["last_weather_date"] = today_str
+        state["last_weather_regime"] = "SKIPPED_ERROR"
+        save_bot_state(state)
+        return False
+
+    weather = build_option_chain_weather(
+        chain_resp,
+        min_wall_room_pts=WEATHER_MIN_WALL_ROOM_PTS,
+        cautious_room_pts=WEATHER_CAUTIOUS_ROOM_PTS,
+        max_theta_pct_day=MAX_THETA_PCT_DAY,
+        iv_crush_vix_chp=WEATHER_IV_CRUSH_VIX_CHP,
+    )
+    card_html = format_weather_card(weather, expiry_label)
+    send_telegram(card_html)
+    state["last_weather_date"] = today_str
+    state["last_weather_regime"] = weather["regime"]
+    save_bot_state(state)
+    room_lbl = f"{weather['wall_room_pts']:.0f}" if weather.get("wall_room_pts") is not None else "N/A"
+    pcr_lbl = f"{weather['pcr']:.2f}" if weather.get("pcr") is not None else "N/A"
+    logging.info(
+        f"Option Chain Weather Card sent | Regime={weather['regime']} | Room={room_lbl} | PCR={pcr_lbl}"
+    )
+    return True
 
 
 def _format_cpr_context_line(cpr_status: str, cpr_reasons: list[str], cpr_metrics: dict) -> str:
@@ -1697,6 +2014,8 @@ def run_bot():
                     "last_journal_bar": None,
                     "last_cpr_date": None,
                     "cpr_blueprints": {},
+                    "last_weather_date": None,
+                    "last_weather_regime": None,
                 }
                 last_polled_bar_slot = None
                 save_bot_state(state)
@@ -1741,6 +2060,9 @@ def run_bot():
                     header = f"🌅 <b>{CPR_BLUEPRINT_HOUR:02d}:{CPR_BLUEPRINT_MINUTE:02d} IST CPR BLUEPRINT ({today_str})</b>"
                     send_telegram(f"{header}\n\n" + "\n\n".join(cards))
                     logging.info(f"CPR Blueprint sent and cached for {sorted(blueprints.keys())}")
+
+            # Read-only 10:55 AM Option Chain Weather Card (once/day Mon-Fri inside [10:55, 15:29 IST])
+            maybe_send_weather_card(fyers, state, now)
 
             # Sleep outside market hours unless an active trade still needs monitoring
             if state["active_trade"] is None and (
