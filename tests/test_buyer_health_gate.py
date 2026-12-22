@@ -146,14 +146,14 @@ class TestBuyerHealthGate(unittest.TestCase):
         self.assertIn("Theta/Delta", joined)
         self.assertEqual(metrics["spread"], 3.0)
 
-    def test_zero_call_oi_pcr_is_inf_not_bearish_zero(self):
+    def test_zero_call_oi_pcr_is_none_not_bearish_zero(self):
         sym = "NSE:NIFTY26D2225500PE"
         oc_resp = {
             "s": "ok",
             "data": {
                 "callOi": 0,
                 "putOi": 50000,
-                "indiavixData": {"ltp": 14.0, "chp": 1.0},
+                "indiavixData": {"ltp": 14.0, "ltpchp": 1.0},
                 "optionsChain": [
                     {
                         "symbol": sym,
@@ -175,9 +175,9 @@ class TestBuyerHealthGate(unittest.TestCase):
         oc_st, gr_st, _, metrics = bot.evaluate_buyer_health(mock, sym, "PE", 25510.0, 60.0, "")
         self.assertEqual(oc_st, "HEALTHY")
         self.assertEqual(gr_st, "HEALTHY")
-        self.assertTrue(math.isinf(metrics["pcr"]))
-        safe_m = bot._json_safe_metrics(metrics)
-        self.assertEqual(safe_m["pcr"], "inf")
+        self.assertIsNone(metrics["pcr"])
+        blk = bot._format_health_block(oc_st, gr_st, [], metrics)
+        self.assertIn("PCR: N/A", blk)
 
     def test_health_journal_csv_append(self):
         orig_csv = bot.HEALTH_JOURNAL_CSV

@@ -209,11 +209,14 @@ def build_cpr_blueprint(daily_df: pd.DataFrame, target_date: date | None = None)
     prev_cpr = cpr_series[-2] if len(cpr_series) >= 2 else None
 
     # 20-day rolling width percentile across prior 20 completed sessions
+    flat_bar = daily_cpr["pdh"] <= daily_cpr["pdl"]
     width_window = [c["width_pct"] for c in cpr_series[-20:]]
     cur_width_pct = daily_cpr["width_pct"]
     width_percentile = (sum(1 for w in width_window if w <= cur_width_pct) / len(width_window)) * 100.0
     width_percentile = round(float(width_percentile), 1)
-    if width_percentile <= 30.0:
+    if flat_bar:
+        width_label = "FLAT_INVALID"
+    elif width_percentile <= 30.0:
         width_label = "NARROW"
     elif width_percentile >= 70.0:
         width_label = "WIDE"
@@ -221,12 +224,15 @@ def build_cpr_blueprint(daily_df: pd.DataFrame, target_date: date | None = None)
         width_label = "NORMAL"
 
     relation = _classify_cpr_relation(daily_cpr, prev_cpr)
+    dates = list(df["trade_date"])
+    ref_date = target_date or datetime.now(IST).date()
+    source_age_days = (ref_date - dates[-1]).days
+    stale_data = source_age_days > 5
 
     # Virgin CPRs from past 20 completed sessions (excluding today's newly formed CPR at index -1)
     virgin_cprs = []
     highs = df["high"].to_numpy(dtype=float)
     lows = df["low"].to_numpy(dtype=float)
-    dates = list(df["trade_date"])
     start_k = max(0, len(df) - 21)
     for k in range(len(df) - 2, start_k - 1, -1):
         c_k = cpr_series[k]
@@ -253,6 +259,9 @@ def build_cpr_blueprint(daily_df: pd.DataFrame, target_date: date | None = None)
     return {
         "target_date": target_date.isoformat() if target_date is not None else "",
         "source_date": dates[-1].isoformat(),
+        "source_age_days": source_age_days,
+        "stale_data": stale_data,
+        "flat_bar": flat_bar,
         "daily": daily_cpr,
         "width_label": width_label,
         "width_percentile": width_percentile,
@@ -342,6 +351,11 @@ def evaluate_cpr_context(
     }
 
     reasons: list[str] = []
+    if blueprint.get("stale_data"):
+        reasons.append(f"Stale CPR source_date ({blueprint.get('source_date', 'N/A')})")
+    if width_label == "FLAT_INVALID":
+        reasons.append("Flat/invalid prior daily bar (PDH <= PDL)")
+
     if bc <= spot <= tc:
         reasons.append(f"Inside CPR chop zone [{bc:.1f}-{tc:.1f}]")
         return "RED (INSIDE_CPR)", reasons, metrics
@@ -377,6 +391,10 @@ def format_cpr_blueprint_card(symbol: str, blueprint: dict) -> str:
         f"PDH/PDL: {d['pdh']:,.2f} / {d['pdl']:,.2f} | PDC: {d['pdc']:,.2f}",
         f"R1/R2: {d['r1']:,.2f} / {d['r2']:,.2f} | S1/S2: {d['s1']:,.2f} / {d['s2']:,.2f}",
     ]
+    if blueprint.get("stale_data"):
+        lines.insert(1, f"⚠️ <b>STALE DATA:</b> source_date {blueprint.get('source_date', 'N/A')} is {blueprint.get('source_age_days', '?')}d old")
+    if width_lbl == "FLAT_INVALID":
+        lines.insert(1, "⚠️ <b>FLAT/INVALID BAR:</b> PDH &lt;= PDL — do not treat as narrow breakout")
     if w:
         lines.append(f"Weekly ({w['week']}): WBC {w['wbc']:,.2f} | WP {w['wp']:,.2f} | WTC {w['wtc']:,.2f} (H {w['pwh']:,.2f} / L {w['pwl']:,.2f})")
     if m:

@@ -12,10 +12,12 @@ Audit      : Zero-impact Index + Option signal audit on connect and via --audit 
 
 import argparse
 import csv
+import html
 import json
 import logging
 import math
 import os
+import re
 import sys
 import time
 from datetime import datetime, timedelta
@@ -109,8 +111,15 @@ WEATHER_CARD_MINUTE = int(os.getenv("WEATHER_CARD_MINUTE", "55"))
 WEATHER_MIN_WALL_ROOM_PTS = float(os.getenv("WEATHER_MIN_WALL_ROOM_PTS", "150.0"))
 WEATHER_CAUTIOUS_ROOM_PTS = float(os.getenv("WEATHER_CAUTIOUS_ROOM_PTS", "250.0"))
 WEATHER_IV_CRUSH_VIX_CHP = float(os.getenv("WEATHER_IV_CRUSH_VIX_CHP", "-8.0"))
+MARKET_HOLIDAYS = {d.strip() for d in os.getenv("MARKET_HOLIDAYS", "2026-12-25").split(",") if d.strip()}
+TELEGRAM_SAFE_MAX_CHARS = 3900
 
 IST = pytz.timezone("Asia/Kolkata")
+
+
+def is_market_holiday(dt_ist: datetime) -> bool:
+    """Return True if dt_ist's IST calendar date is listed in MARKET_HOLIDAYS."""
+    return dt_ist.strftime("%Y-%m-%d") in MARKET_HOLIDAYS
 
 
 # =====================================================================
@@ -135,21 +144,56 @@ def is_placeholder(val: str) -> bool:
     return (not val) or ("YOUR_" in val) or ("PASTE_" in val)
 
 
-def send_telegram(message: str, retries: int = 3):
+def _prepare_telegram_payloads(message: str, max_chars: int = TELEGRAM_SAFE_MAX_CHARS) -> list[dict]:
+    """
+    Keep valid HTML messages <= max_chars untouched. If oversized, strip HTML tags and split
+    strictly on line boundaries as plain text (no parse_mode) to prevent mid-tag HTTP 400 drops.
+    """
+    if len(message) <= max_chars:
+        return [{"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}]
+
+    plain = html.unescape(re.sub(r"<[^>]+>", "", message))
+    chunks: list[str] = []
+    cur = ""
+    for line in plain.splitlines(keepends=True):
+        if len(line) > max_chars:
+            if cur:
+                chunks.append(cur.rstrip("\n"))
+                cur = ""
+            for start in range(0, len(line), max_chars):
+                chunks.append(line[start : start + max_chars].rstrip("\n"))
+        elif len(cur) + len(line) > max_chars:
+            chunks.append(cur.rstrip("\n"))
+            cur = line
+        else:
+            cur += line
+    if cur:
+        chunks.append(cur.rstrip("\n"))
+    return [{"chat_id": TELEGRAM_CHAT_ID, "text": chunk} for chunk in chunks if chunk]
+
+
+def send_telegram(message: str, retries: int = 3) -> bool:
     if not ENABLE_TELEGRAM or is_placeholder(TELEGRAM_BOT_TOKEN) or is_placeholder(TELEGRAM_CHAT_ID):
-        return
+        return False
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "HTML"}
-    for attempt in range(1, retries + 1):
-        try:
-            resp = requests.post(url, json=payload, timeout=8)
-            if resp.status_code == 200:
-                return
-            logging.warning(f"Telegram HTTP {resp.status_code} (attempt {attempt}/{retries}): {resp.text}")
-        except Exception as exc:
-            logging.error(f"Telegram alert failed (attempt {attempt}/{retries}): {exc}")
-        if attempt < retries:
-            time.sleep(2)
+    payloads = _prepare_telegram_payloads(message)
+    all_ok = True
+    for payload in payloads:
+        sent = False
+        for attempt in range(1, retries + 1):
+            try:
+                resp = requests.post(url, json=payload, timeout=8)
+                if resp.status_code == 200:
+                    sent = True
+                    break
+                logging.warning(f"Telegram HTTP {resp.status_code} (attempt {attempt}/{retries}): {resp.text}")
+            except Exception as exc:
+                logging.error(f"Telegram alert failed (attempt {attempt}/{retries}): {exc}")
+            if attempt < retries:
+                time.sleep(2)
+        if not sent:
+            all_ok = False
+    return all_ok
 
 
 # =====================================================================
@@ -187,9 +231,11 @@ def load_bot_state(today_str: str) -> dict:
             "last_checked_bar": saved.get("last_checked_bar"),
             "last_journal_bar": saved.get("last_journal_bar"),
             "last_cpr_date": saved.get("last_cpr_date"),
+            "last_cpr_attempt_date": saved.get("last_cpr_attempt_date"),
             "cpr_blueprints": saved.get("cpr_blueprints") if isinstance(saved.get("cpr_blueprints"), dict) else {},
             "last_weather_date": saved.get("last_weather_date"),
             "last_weather_regime": saved.get("last_weather_regime"),
+            "daily_quota_alert_date": saved.get("daily_quota_alert_date"),
         }
     fresh = {
         "date": today_str,
@@ -198,9 +244,11 @@ def load_bot_state(today_str: str) -> dict:
         "last_checked_bar": None,
         "last_journal_bar": None,
         "last_cpr_date": None,
+        "last_cpr_attempt_date": None,
         "cpr_blueprints": {},
         "last_weather_date": None,
         "last_weather_regime": None,
+        "daily_quota_alert_date": None,
     }
     atomic_write_json(STATE_PATH, fresh)
     return fresh
@@ -290,7 +338,7 @@ class TokenManager:
         logging.error(f"FYERS Auth Failed for candidate token: {resp}")
         self.bad_token = candidate
         if notify_telegram:
-            send_telegram(f"❌ <b>FYERS Auth Failed!</b>\n{resp}\nPlease re-login via OAuth link.")
+            send_telegram(f"❌ <b>FYERS Auth Failed!</b>\n{html.escape(str(resp))}\nPlease re-login via OAuth link.")
         return None
 
 
@@ -583,12 +631,17 @@ def _fetch_option_chain_resp_with_expiry(
     ref_date=None,
     strikecount: int = 10,
     include_greeks: bool = False,
+    symbol: str = SPOT_SYMBOL,
 ) -> tuple[dict, str, str]:
-    """Fetches FYERS Option Chain v3 response applying Tuesday next-week expiry rollover."""
+    """Fetches FYERS Option Chain v3 response applying NIFTY Tuesday next-week expiry rollover."""
+    if symbol != "NSE:NIFTY50-INDEX":
+        raise ValueError(
+            f"NIFTY-only option-chain rollover (Tue expiry) cannot run for {symbol!r}."
+        )
     check_date = ref_date or datetime.now(IST)
     is_tuesday = (check_date.weekday() == 1)
 
-    req_data = {"symbol": SPOT_SYMBOL, "strikecount": strikecount, "timestamp": ""}
+    req_data = {"symbol": symbol, "strikecount": strikecount, "timestamp": ""}
     if include_greeks:
         req_data["greeks"] = "1"
 
@@ -606,7 +659,7 @@ def _fetch_option_chain_resp_with_expiry(
         next_exp_lbl = str(expiries[1].get("date", "N/A"))
         logging.info(f"Tuesday Expiry Protection: Switching to Next Week Expiry ({next_exp_lbl})")
         time.sleep(0.35)
-        nw_req = {"symbol": SPOT_SYMBOL, "strikecount": strikecount, "timestamp": next_exp_ts}
+        nw_req = {"symbol": symbol, "strikecount": strikecount, "timestamp": next_exp_ts}
         if include_greeks:
             nw_req["greeks"] = "1"
         nw_resp = fyers.optionchain(data=nw_req)
@@ -717,6 +770,16 @@ def _extract_greek(item: dict, key: str) -> float | None:
     return _safe_float(item.get(key))
 
 
+def _extract_vix_metrics(oc_data: dict) -> tuple[float | None, float | None]:
+    """Shared India VIX extractor preferring FYERS v3 `ltpchp` with fallback to `chp`."""
+    vix_data = oc_data.get("indiavixData") if isinstance(oc_data.get("indiavixData"), dict) else {}
+    vix_ltp = _safe_float(vix_data.get("ltp"))
+    vix_chp = _safe_float(vix_data.get("ltpchp"))
+    if vix_chp is None:
+        vix_chp = _safe_float(vix_data.get("chp"))
+    return vix_ltp, vix_chp
+
+
 def evaluate_buyer_health(
     fyers,
     symbol: str,
@@ -724,10 +787,11 @@ def evaluate_buyer_health(
     spot_ltp: float,
     atr14: float,
     expiry_epoch: str = "",
+    spot_symbol: str = SPOT_SYMBOL,
 ) -> tuple[str, str, list[str], dict]:
     """
-    Evaluates Option Chain Health and Option Greeks Health for a candidate buyer entry.
-    Intended to run ONLY when a 15m bar emits a raw CE/PE signal (never inside the 2s monitor loop).
+    Evaluates Option Chain Health and Option Greeks Health for a candidate NIFTY buyer entry.
+    Intended to run ONLY when a 15m bar emits a raw CE/PE signal (never inside the monitor loop).
     Returns (oc_status, greek_status, reasons, metrics).
     """
     oc_reasons: list[str] = []
@@ -750,12 +814,16 @@ def evaluate_buyer_health(
         "vega": None,
         "ltp": None,
     }
+    if spot_symbol != "NSE:NIFTY50-INDEX":
+        msg = f"NIFTY-only OI/spread rules cannot run for {spot_symbol}"
+        logging.warning(msg)
+        return "UNHEALTHY", "UNHEALTHY", [msg], metrics
 
     # 1. Option Chain with Greeks=1
     try:
         oc_resp = fyers.optionchain(
             data={
-                "symbol": SPOT_SYMBOL,
+                "symbol": spot_symbol,
                 "strikecount": 10,
                 "timestamp": str(expiry_epoch or ""),
                 "greeks": "1",
@@ -770,10 +838,8 @@ def evaluate_buyer_health(
     oc_data = oc_resp.get("data", {}) if isinstance(oc_resp.get("data"), dict) else {}
     chain = oc_data.get("optionsChain", []) or []
 
-    # India VIX (prefer inline indiavixData from FYERS optionchain to avoid an extra API call)
-    vix_data = oc_data.get("indiavixData") if isinstance(oc_data.get("indiavixData"), dict) else {}
-    vix_ltp = _safe_float(vix_data.get("ltp"))
-    vix_chp = _safe_float(vix_data.get("chp"))
+    # India VIX (prefer inline indiavixData.ltpchp, fallback chp, avoiding extra quotes() call)
+    vix_ltp, vix_chp = _extract_vix_metrics(oc_data)
     if vix_chp is None and hasattr(fyers, "quotes"):
         try:
             q_resp = fyers.quotes(data={"symbols": "NSE:INDIAVIX-INDEX"})
@@ -786,16 +852,14 @@ def evaluate_buyer_health(
     metrics["vix_ltp"] = vix_ltp
     metrics["vix_chp"] = vix_chp
 
-    # Overall PCR (safe when call OI == 0: never emit misleading 0.0)
+    # Overall PCR (consistent with build_option_chain_weather: None when callOi <= 0)
     total_ce_oi = _safe_float(oc_data.get("callOi"))
     total_pe_oi = _safe_float(oc_data.get("putOi"))
     if total_ce_oi is None or total_pe_oi is None:
         total_ce_oi = sum(_safe_float(x.get("oi")) or 0.0 for x in chain if x.get("option_type") == "CE")
         total_pe_oi = sum(_safe_float(x.get("oi")) or 0.0 for x in chain if x.get("option_type") == "PE")
-    if total_ce_oi > 0:
+    if total_ce_oi > 0 and total_pe_oi is not None:
         metrics["pcr"] = round(total_pe_oi / total_ce_oi, 2)
-    elif total_pe_oi > 0:
-        metrics["pcr"] = float("inf")
     else:
         metrics["pcr"] = None
 
@@ -870,9 +934,9 @@ def evaluate_buyer_health(
     elif spread > max_spread:
         oc_reasons.append(f"Wide spread ₹{spread:.2f} > ₹{max_spread:.2f}")
 
-    # 4. India VIX IV Crush Check (must be > -8%)
-    if vix_chp is not None and vix_chp <= -8.0:
-        oc_reasons.append(f"IV crush (VIX {vix_chp:+.1f}% <= -8%)")
+    # 4. India VIX IV Crush Check (reuses WEATHER_IV_CRUSH_VIX_CHP)
+    if vix_chp is not None and vix_chp <= WEATHER_IV_CRUSH_VIX_CHP:
+        oc_reasons.append(f"IV crush (VIX {vix_chp:+.1f}% <= {WEATHER_IV_CRUSH_VIX_CHP:.1f}%)")
 
     # 5. Option Greeks Health
     delta = metrics["delta"]
@@ -1008,7 +1072,7 @@ def _format_health_block(oc_status: str, greek_status: str, reasons: list[str], 
     gr_icon = "🟢" if greek_status == "HEALTHY" else "🔴"
 
     pcr_val = metrics.get("pcr")
-    pcr_str = "N/A" if pcr_val is None else ("inf" if isinstance(pcr_val, float) and math.isinf(pcr_val) else f"{pcr_val}")
+    pcr_str = "N/A" if pcr_val is None else f"{pcr_val:.2f}" if isinstance(pcr_val, (int, float)) else html.escape(str(pcr_val))
     oi_val = metrics.get("oi_wall_oichp")
     oi_str = f"{oi_val:+.1f}%" if oi_val is not None else "N/A"
     vix_ltp = metrics.get("vix_ltp")
@@ -1034,7 +1098,7 @@ def _format_health_block(oc_status: str, greek_status: str, reasons: list[str], 
         f"Δ: {d_str} | Θ: {th_str} | Θ%/d: {thp_str} | IV: {iv_str} | Γ: {gm_str} | Vega: {vg_str}",
     ]
     if reasons:
-        lines.append(f"Reason(s): {'; '.join(reasons)}")
+        lines.append(f"Reason(s): {html.escape('; '.join(str(r) for r in reasons))}")
     return "\n".join(lines)
 
 
@@ -1083,12 +1147,8 @@ def build_option_chain_weather(
     if spot is None:
         spot = _safe_float(spot_fallback)
 
-    # India VIX (FYERS v3 schema uses ltpchp; fallback to chp)
-    vix_data = oc_data.get("indiavixData") if isinstance(oc_data.get("indiavixData"), dict) else {}
-    vix_ltp = _safe_float(vix_data.get("ltp"))
-    vix_chp = _safe_float(vix_data.get("ltpchp"))
-    if vix_chp is None:
-        vix_chp = _safe_float(vix_data.get("chp"))
+    # India VIX (shared helper: prefers FYERS v3 ltpchp, falls back to chp)
+    vix_ltp, vix_chp = _extract_vix_metrics(oc_data)
 
     # Overall OI & safe PCR (never emit misleading 0.0 when callOi <= 0 or missing)
     call_oi = _safe_float(oc_data.get("callOi"))
@@ -1256,9 +1316,9 @@ def format_weather_card(weather: dict, expiry_label: str) -> str:
         f"Regime: <b>{weather['regime']}</b>",
     ]
     if weather.get("reasons"):
-        lines.append(f"Reason(s): {'; '.join(weather['reasons'])}")
+        lines.append(f"Reason(s): {html.escape('; '.join(str(r) for r in weather['reasons']))}")
     lines.extend([
-        f"Spot: <code>{spot_s}</code> | Expiry: <code>{expiry_label}</code>",
+        f"Spot: <code>{spot_s}</code> | Expiry: <code>{html.escape(str(expiry_label))}</code>",
         f"Res Wall (CE OI): {_fmt_wall(weather.get('res_wall'))}",
         f"Sup Wall (PE OI): {_fmt_wall(weather.get('sup_wall'))}",
         f"Wall Room: <b>{room_s}</b> | PCR: <b>{pcr_s}</b> | VIX: {vix_s}",
@@ -1266,17 +1326,69 @@ def format_weather_card(weather: dict, expiry_label: str) -> str:
         _fmt_atm_greeks("ATM CE", weather.get("atm_ce", {})),
         _fmt_atm_greeks("ATM PE", weather.get("atm_pe", {})),
         "<i>Read-only pre-window context — does NOT block Test-B.</i>",
+        "<i>Not covered: Breaking news, RBI/Fed, FII/DII, NSE breadth.</i>",
     ])
     return "\n".join(lines)
+
+
+def maybe_send_cpr_blueprint(fyers, state: dict, now_ist: datetime) -> bool:
+    """
+    Once-per-day Mon-Fri scheduler for the 09:10 IST CPR Blueprint.
+    Strictly bounded inside [CPR_BLUEPRINT_HOUR:CPR_BLUEPRINT_MINUTE, 15:29 IST],
+    skips MARKET_HOLIDAYS, prevents retry spinning on non-quota errors, and
+    propagates -360 daily quota errors to the bbaa55b circuit breaker.
+    """
+    if not CPR_SCANNER_ENABLED or now_ist.weekday() > 4 or is_market_holiday(now_ist):
+        return False
+
+    today_str = now_ist.strftime("%Y-%m-%d")
+    if state.get("last_cpr_date") == today_str or state.get("last_cpr_attempt_date") == today_str:
+        return False
+
+    cur_min = now_ist.hour * 60 + now_ist.minute
+    start_min = CPR_BLUEPRINT_HOUR * 60 + CPR_BLUEPRINT_MINUTE
+    end_min = 15 * 60 + 29
+    if not (start_min <= cur_min <= end_min):
+        return False
+
+    blueprints: dict = {}
+    cards: list[str] = []
+    for idx_sym, cpr_sym in enumerate(CPR_SYMBOLS):
+        if idx_sym > 0:
+            time.sleep(0.35)
+        try:
+            ddf = cpr_scanner.fetch_daily_candles(fyers, cpr_sym, days=90)
+            bp = cpr_scanner.build_cpr_blueprint(ddf, target_date=now_ist.date())
+            blueprints[cpr_sym] = bp
+            cards.append(cpr_scanner.format_cpr_blueprint_card(cpr_sym, bp))
+        except Exception as cpr_err:
+            if is_daily_limit_error(cpr_err):
+                raise
+            logging.warning(f"CPR blueprint fetch failed for {cpr_sym}: {cpr_err}")
+
+    # Mark attempt date even on non-quota failures so the loop never spins on history()
+    state["last_cpr_attempt_date"] = today_str
+    if blueprints:
+        state["cpr_blueprints"] = blueprints
+        state["last_cpr_date"] = today_str
+        save_bot_state(state)
+        header = f"🌅 <b>{CPR_BLUEPRINT_HOUR:02d}:{CPR_BLUEPRINT_MINUTE:02d} IST CPR BLUEPRINT ({today_str})</b>"
+        send_telegram(f"{header}\n\n" + "\n\n".join(cards))
+        logging.info(f"CPR Blueprint sent and cached for {sorted(blueprints.keys())}")
+        return True
+
+    save_bot_state(state)
+    logging.warning(f"CPR Blueprint skipped for {today_str} after non-quota fetch errors (will not retry today).")
+    return False
 
 
 def maybe_send_weather_card(fyers, state: dict, now_ist: datetime) -> bool:
     """
     Once-per-day Mon-Fri scheduler for the 10:55 AM Option Chain Weather Card.
-    Strictly runs inside [WEATHER_CARD_HOUR:WEATHER_CARD_MINUTE, 15:29 IST].
-    Propagates -360 daily quota errors to the bbaa55b circuit breaker.
+    Strictly runs inside [WEATHER_CARD_HOUR:WEATHER_CARD_MINUTE, 15:29 IST],
+    skips MARKET_HOLIDAYS, and propagates -360 daily quota errors to the bbaa55b circuit breaker.
     """
-    if not WEATHER_CARD_ENABLED or now_ist.weekday() > 4:
+    if not WEATHER_CARD_ENABLED or now_ist.weekday() > 4 or is_market_holiday(now_ist):
         return False
 
     today_str = now_ist.strftime("%Y-%m-%d")
@@ -1332,7 +1444,7 @@ def _format_cpr_context_line(cpr_status: str, cpr_reasons: list[str], cpr_metric
     obs_str = f"{obs_name} ({obs_pts:.1f}pt)" if obs_name and obs_pts is not None else "None"
     line = f"\nCPR Context: {icon} {short_lbl} | Width: {w_lbl} | Rel: {rel} | Obstacle: {obs_str}"
     if cpr_reasons:
-        line += f"\nCPR Note: {'; '.join(cpr_reasons)}"
+        line += f"\nCPR Note: {html.escape('; '.join(str(r) for r in cpr_reasons))}"
     return line
 
 
@@ -1793,7 +1905,7 @@ def audit_recent_signals(fyers, days: int = 1, send_tg: bool = False) -> list[st
         tg_body = "\n".join(lines)
         if len(tg_body) > 3800:
             tg_body = tg_body[:3800] + "\n... (truncated)"
-        send_telegram(f"🔎 <b>Signal Audit</b>\n<pre>{tg_body}</pre>")
+        send_telegram(f"🔎 <b>Signal Audit</b>\n<pre>{html.escape(tg_body)}</pre>")
 
     return lines
 
@@ -1801,11 +1913,50 @@ def audit_recent_signals(fyers, days: int = 1, send_tg: bool = False) -> list[st
 # =====================================================================
 # 7. ORDER EXECUTION, ORDERBOOK VERIFICATION & SAFE EXIT RETRY
 # =====================================================================
+_QUOTE_WARN_LAST: dict[str, float] = {}
+
+
+def _warn_quote_throttled(sym_key: str, message: str, cooldown_sec: float = 60.0):
+    now_ts = time.monotonic()
+    if now_ts - _QUOTE_WARN_LAST.get(sym_key, 0.0) >= cooldown_sec:
+        _QUOTE_WARN_LAST[sym_key] = now_ts
+        logging.warning(message)
+
+
 def get_live_ltps(fyers, symbols: list) -> dict:
+    """
+    Safe FYERS quotes() LTP extractor:
+    Validates top-level s == 'ok' and per-symbol s == 'ok', dict v, and finite lp > 0.
+    Does NOT reject valid index quotes based on `tt` (FYERS `tt` can be a midnight date epoch).
+    """
     resp = fyers.quotes(data={"symbols": ",".join(symbols)})
-    if resp.get("s") != "ok":
+    if not isinstance(resp, dict) or resp.get("s") != "ok":
         raise RuntimeError(f"Quotes API error: {resp}")
-    return {item["n"]: float(item["v"]["lp"]) for item in resp.get("d", [])}
+
+    out: dict[str, float] = {}
+    items = resp.get("d")
+    if not isinstance(items, list):
+        _warn_quote_throttled("__d_invalid__", f"Quotes response 'd' is not a list: {resp}")
+        return out
+
+    for item in items:
+        if not isinstance(item, dict):
+            _warn_quote_throttled("__item_type__", f"Skipping non-dict quote item: {item!r}")
+            continue
+        sym_name = item.get("n")
+        if not sym_name or item.get("s") != "ok":
+            _warn_quote_throttled(str(sym_name or "__item_err__"), f"Skipping errored quote item: {item}")
+            continue
+        v_obj = item.get("v")
+        if not isinstance(v_obj, dict):
+            _warn_quote_throttled(str(sym_name), f"Skipping quote with missing 'v' dict for {sym_name}: {item}")
+            continue
+        lp = _safe_float(v_obj.get("lp"))
+        if lp is None or lp <= 0:
+            _warn_quote_throttled(str(sym_name), f"Skipping invalid lp ({v_obj.get('lp')!r}) for {sym_name}")
+            continue
+        out[str(sym_name)] = lp
+    return out
 
 
 def _find_order_in_book(fyers, order_id: str) -> dict | None:
@@ -1883,7 +2034,7 @@ def execute_verified_entry(fyers, symbol: str, qty: int, ref_ltp: float, tag: st
     resp = fyers.place_order(data=payload)
     logging.info(f"[LIVE ENTRY ORDER] BUY {symbol} -> {resp}")
     if resp.get("s") != "ok" or not resp.get("id"):
-        send_telegram(f"⚠️ <b>ENTRY ORDER REJECTED</b>\n{symbol}\n{resp}")
+        send_telegram(f"⚠️ <b>ENTRY ORDER REJECTED</b>\n{html.escape(str(symbol))}\n{html.escape(str(resp))}")
         return False, None
 
     order_id = str(resp["id"])
@@ -1971,9 +2122,9 @@ def execute_safe_exit(fyers, symbol: str, qty: int, ref_ltp: float, tag: str) ->
         logging.critical(f"Market exit order {mkt_id} not confirmed filled ({state}: {detail})!")
 
     send_telegram(
-        f"🚨 <b>CRITICAL: EXIT FAILED FOR {symbol}</b>\n"
+        f"🚨 <b>CRITICAL: EXIT FAILED FOR {html.escape(str(symbol))}</b>\n"
         f"Limit & Market fallback unconfirmed. Keeping position tracked & retrying in 10s!\n"
-        f"Resp: {mkt_resp}"
+        f"Resp: {html.escape(str(mkt_resp))}"
     )
     return False, None
 
@@ -1988,7 +2139,7 @@ def run_bot():
     state = load_bot_state(current_day_str)
     audited_token = None
     last_polled_bar_slot = None
-    daily_quota_alert_date = None
+    holiday_logged_date = None
 
     logging.info(
         f"Clean Core v3.3 Booted | Mode={'LIVE' if LIVE_MODE else 'PAPER'} | "
@@ -2013,13 +2164,22 @@ def run_bot():
                     "last_checked_bar": None,
                     "last_journal_bar": None,
                     "last_cpr_date": None,
+                    "last_cpr_attempt_date": None,
                     "cpr_blueprints": {},
                     "last_weather_date": None,
                     "last_weather_regime": None,
+                    "daily_quota_alert_date": None,
                 }
                 last_polled_bar_slot = None
                 save_bot_state(state)
                 logging.info(f"New trading day detected: {today_str}")
+
+            if is_market_holiday(now):
+                if holiday_logged_date != today_str:
+                    holiday_logged_date = today_str
+                    logging.info(f"Exchange holiday ({today_str}) — skipping CPR, Weather, and live 15m polling.")
+                time.sleep(30)
+                continue
 
             fyers = token_mgr.ensure_valid_fyers_client(now)
             if fyers is None:
@@ -2034,32 +2194,8 @@ def run_bot():
                 except Exception as audit_err:
                     logging.warning(f"Startup signal audit failed (non-fatal): {audit_err}")
 
-            # Pre-market 09:10 IST CPR Blueprint (once/day Mon-Fri, honors -360 daily circuit breaker)
-            after_cpr_time = (now.hour > CPR_BLUEPRINT_HOUR) or (
-                now.hour == CPR_BLUEPRINT_HOUR and now.minute >= CPR_BLUEPRINT_MINUTE
-            )
-            if CPR_SCANNER_ENABLED and (now.weekday() <= 4) and after_cpr_time and (state.get("last_cpr_date") != today_str):
-                blueprints: dict = {}
-                cards: list[str] = []
-                for idx_sym, cpr_sym in enumerate(CPR_SYMBOLS):
-                    if idx_sym > 0:
-                        time.sleep(0.35)
-                    try:
-                        ddf = cpr_scanner.fetch_daily_candles(fyers, cpr_sym, days=90)
-                        bp = cpr_scanner.build_cpr_blueprint(ddf, target_date=now.date())
-                        blueprints[cpr_sym] = bp
-                        cards.append(cpr_scanner.format_cpr_blueprint_card(cpr_sym, bp))
-                    except Exception as cpr_err:
-                        if is_daily_limit_error(cpr_err):
-                            raise
-                        logging.warning(f"CPR blueprint fetch failed for {cpr_sym}: {cpr_err}")
-                if blueprints:
-                    state["cpr_blueprints"] = blueprints
-                    state["last_cpr_date"] = today_str
-                    save_bot_state(state)
-                    header = f"🌅 <b>{CPR_BLUEPRINT_HOUR:02d}:{CPR_BLUEPRINT_MINUTE:02d} IST CPR BLUEPRINT ({today_str})</b>"
-                    send_telegram(f"{header}\n\n" + "\n\n".join(cards))
-                    logging.info(f"CPR Blueprint sent and cached for {sorted(blueprints.keys())}")
+            # Pre-market 09:10 IST CPR Blueprint (once/day Mon-Fri inside [09:10, 15:29 IST])
+            maybe_send_cpr_blueprint(fyers, state, now)
 
             # Read-only 10:55 AM Option Chain Weather Card (once/day Mon-Fri inside [10:55, 15:29 IST])
             maybe_send_weather_card(fyers, state, now)
@@ -2072,11 +2208,18 @@ def run_bot():
                 continue
 
             # ---------------------------------------------------------
-            # A. Active Trade Risk Monitor (Every 2s)
+            # A. Active Trade Risk Monitor (Every MONITOR_POLL_SEC)
             # ---------------------------------------------------------
             active_trade = state["active_trade"]
             if active_trade is not None:
                 ltps = get_live_ltps(fyers, [SPOT_SYMBOL, active_trade["opt_symbol"]])
+                if SPOT_SYMBOL not in ltps or active_trade["opt_symbol"] not in ltps:
+                    _warn_quote_throttled(
+                        "__missing_active_ltp__",
+                        f"Incomplete quotes for monitor loop; got keys={sorted(ltps.keys())}, retrying after {MONITOR_POLL_SEC:.0f}s",
+                    )
+                    time.sleep(MONITOR_POLL_SEC)
+                    continue
                 spot_ltp = ltps[SPOT_SYMBOL]
                 opt_ltp = ltps[active_trade["opt_symbol"]]
                 unrealized_pnl = (opt_ltp - active_trade["opt_entry"]) * ORDER_QTY
@@ -2259,9 +2402,9 @@ def run_bot():
                                                 )
                                                 send_telegram(
                                                     f"⛔ <b>Trade Blocked (Buyer Health Gate)</b>\n"
-                                                    f"<code>{opt_symbol}</code>\n"
-                                                    f"OC: {oc_health} | Greeks: {greek_health}\n"
-                                                    f"Reason(s): {'; '.join(h_reasons)}"
+                                                    f"<code>{html.escape(str(opt_symbol))}</code>\n"
+                                                    f"OC: {html.escape(str(oc_health))} | Greeks: {html.escape(str(greek_health))}\n"
+                                                    f"Reason(s): {html.escape('; '.join(str(r) for r in h_reasons))}"
                                                 )
 
                                         nifty_bp = (state.get("cpr_blueprints") or {}).get(SPOT_SYMBOL)
@@ -2285,9 +2428,9 @@ def run_bot():
                                                 )
                                                 send_telegram(
                                                     f"⛔ <b>Trade Blocked (CPR Gate)</b>\n"
-                                                    f"<code>{opt_symbol}</code>\n"
-                                                    f"Status: {cpr_status}\n"
-                                                    f"Reason(s): {'; '.join(cpr_reasons)}"
+                                                    f"<code>{html.escape(str(opt_symbol))}</code>\n"
+                                                    f"Status: {html.escape(str(cpr_status))}\n"
+                                                    f"Reason(s): {html.escape('; '.join(str(r) for r in cpr_reasons))}"
                                                 )
 
                                         if not blocked_by_gate:
@@ -2336,8 +2479,9 @@ def run_bot():
             if is_daily_limit_error(err):
                 today_err_str = datetime.now(IST).strftime("%Y-%m-%d")
                 logging.error(f"FYERS daily API quota reached; sleeping {DAILY_QUOTA_BACKOFF_SEC}s: {err}")
-                if daily_quota_alert_date != today_err_str:
-                    daily_quota_alert_date = today_err_str
+                if state.get("daily_quota_alert_date") != today_err_str:
+                    state["daily_quota_alert_date"] = today_err_str
+                    save_bot_state(state)
                     send_telegram(
                         f"⛔ <b>FYERS Daily API Quota Reached ({today_err_str})</b>\n"
                         f"Pausing polls for {DAILY_QUOTA_BACKOFF_SEC // 60} min to stop alert spam.\n"
@@ -2351,7 +2495,7 @@ def run_bot():
                 logging.exception(f"Loop error: {err}")
                 if is_auth_error(err):
                     token_mgr.invalidate()
-                send_telegram(f"⚠️ <b>Bot Error:</b> {err}")
+                send_telegram(f"⚠️ <b>Bot Error:</b> {html.escape(str(err))}")
                 time.sleep(10)
 
 
