@@ -2011,11 +2011,21 @@ def _cancel_and_recheck(fyers, order_id: str) -> tuple[bool, float | None]:
     return False, None
 
 
+def _sanitize_order_tag(tag: str, fallback: str = "CleanCore") -> str:
+    """Enforces FYERS API v3 orderTag constraint: strictly [A-Za-z0-9]{1,30}, never 'Untagged'."""
+    cleaned = re.sub(r"[^A-Za-z0-9]", "", str(tag or ""))[:30]
+    if not cleaned or cleaned.lower() == "untagged":
+        fb_clean = re.sub(r"[^A-Za-z0-9]", "", str(fallback or "CleanCore"))[:30]
+        cleaned = fb_clean if (fb_clean and fb_clean.lower() != "untagged") else "CleanCore"
+    return cleaned
+
+
 def execute_verified_entry(fyers, symbol: str, qty: int, ref_ltp: float, tag: str) -> tuple[bool, float | None]:
     """Places Limit BUY (LTP + 2.5) and verifies fill via orderbook up to 6s."""
+    safe_tag = _sanitize_order_tag(tag, fallback="CleanCoreEntry")
     limit_price = round(ref_ltp + LIMIT_BUFFER_PTS, 1)
     if not LIVE_MODE:
-        logging.info(f"[PAPER ENTRY] BUY {qty} {symbol} @ ₹{ref_ltp:.2f} (LimitRef: ₹{limit_price:.2f}) [{tag}]")
+        logging.info(f"[PAPER ENTRY] BUY {qty} {symbol} @ ₹{ref_ltp:.2f} (LimitRef: ₹{limit_price:.2f}) [{safe_tag}]")
         return True, ref_ltp
 
     payload = {
@@ -2029,7 +2039,7 @@ def execute_verified_entry(fyers, symbol: str, qty: int, ref_ltp: float, tag: st
         "validity": "DAY",
         "disclosedQty": 0,
         "offlineOrder": False,
-        "orderTag": tag[:20],
+        "orderTag": safe_tag,
     }
     resp = fyers.place_order(data=payload)
     logging.info(f"[LIVE ENTRY ORDER] BUY {symbol} -> {resp}")
@@ -2062,9 +2072,10 @@ def execute_safe_exit(fyers, symbol: str, qty: int, ref_ltp: float, tag: str) ->
     Tries Limit SELL (LTP - 2.5); if rejected or unfilled after 6s, immediately falls back
     to Market SELL (type=2). Never drops position tracking unless exit is confirmed filled.
     """
+    safe_tag = _sanitize_order_tag(tag, fallback="CleanCoreExit")
     limit_price = round(max(0.05, ref_ltp - LIMIT_BUFFER_PTS), 1)
     if not LIVE_MODE:
-        logging.info(f"[PAPER EXIT] SELL {qty} {symbol} @ ₹{ref_ltp:.2f} (LimitRef: ₹{limit_price:.2f}) [{tag}]")
+        logging.info(f"[PAPER EXIT] SELL {qty} {symbol} @ ₹{ref_ltp:.2f} (LimitRef: ₹{limit_price:.2f}) [{safe_tag}]")
         return True, ref_ltp
 
     # 1. Protected Limit Sell
@@ -2079,7 +2090,7 @@ def execute_safe_exit(fyers, symbol: str, qty: int, ref_ltp: float, tag: str) ->
         "validity": "DAY",
         "disclosedQty": 0,
         "offlineOrder": False,
-        "orderTag": tag[:20],
+        "orderTag": safe_tag,
     }
     resp = fyers.place_order(data=limit_payload)
     logging.info(f"[LIVE EXIT LIMIT] SELL {symbol} -> {resp}")
@@ -2109,7 +2120,7 @@ def execute_safe_exit(fyers, symbol: str, qty: int, ref_ltp: float, tag: str) ->
         "validity": "DAY",
         "disclosedQty": 0,
         "offlineOrder": False,
-        "orderTag": "CCV32_MKT_EXIT",
+        "orderTag": _sanitize_order_tag("CleanCoreMktExit", fallback="CleanCoreExit"),
     }
     mkt_resp = fyers.place_order(data=mkt_payload)
     logging.info(f"[LIVE EXIT MARKET] SELL {symbol} -> {mkt_resp}")
@@ -2281,7 +2292,7 @@ def run_bot():
 
                 if exit_reason:
                     exited, exit_px = execute_safe_exit(
-                        fyers, active_trade["opt_symbol"], ORDER_QTY, opt_ltp, "CCV32_EXIT"
+                        fyers, active_trade["opt_symbol"], ORDER_QTY, opt_ltp, "CleanCoreExit"
                     )
                     if not exited:
                         time.sleep(10)
@@ -2435,7 +2446,7 @@ def run_bot():
 
                                         if not blocked_by_gate:
                                             filled, entry_px = execute_verified_entry(
-                                                fyers, opt_symbol, ORDER_QTY, opt_ltp, f"CCV32_{signal['side']}"
+                                                fyers, opt_symbol, ORDER_QTY, opt_ltp, f"CleanCoreEntry{signal['side']}"
                                             )
                                             if filled and entry_px is not None:
                                                 state["active_trade"] = {

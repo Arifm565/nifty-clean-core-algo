@@ -13,6 +13,7 @@ Offline unit tests for 0fce1b6 reliability hardening:
 import datetime
 import html
 import os
+import re
 import sys
 import tempfile
 import types
@@ -266,6 +267,70 @@ class TestReliabilityHardening(unittest.TestCase):
                 self.assertIsNone(next_day["daily_quota_alert_date"])
         finally:
             bot.STATE_PATH = orig_state
+
+    def test_sanitize_order_tag_and_live_order_paths(self):
+        # 1. Direct sanitizer edge cases
+        self.assertEqual(bot._sanitize_order_tag("CCV32_CE"), "CCV32CE")
+        self.assertEqual(bot._sanitize_order_tag("clean-core exit 1!"), "cleancoreexit1")
+        self.assertEqual(len(bot._sanitize_order_tag("A" * 45)), 30)
+        self.assertEqual(bot._sanitize_order_tag(""), "CleanCore")
+        self.assertEqual(bot._sanitize_order_tag("___---   "), "CleanCore")
+        self.assertEqual(bot._sanitize_order_tag("Untagged", fallback="CleanCoreEntry"), "CleanCoreEntry")
+        self.assertEqual(bot._sanitize_order_tag("un_tagged", fallback="CleanCoreExit"), "CleanCoreExit")
+
+        # 2. Verify every orderTag passed to mocked fyers.place_order() across entry & exit (limit + market fallback)
+        captured_payloads = []
+        order_seq = {"n": 0}
+
+        class MockOrdersFyers:
+            def place_order(self, data):
+                captured_payloads.append(data)
+                order_seq["n"] += 1
+                # Reject the Limit exit (2nd call) so Market fallback (3rd call) also executes
+                if order_seq["n"] == 2:
+                    return {"s": "error", "code": -99, "message": "limit exit rejected"}
+                return {"s": "ok", "id": f"OID{order_seq['n']}"}
+
+            def orderbook(self):
+                return {
+                    "s": "ok",
+                    "orderBook": [
+                        {"id": f"OID{k}", "status": 2, "tradedPrice": 150.0, "message": "filled"}
+                        for k in (1, 3)
+                    ],
+                }
+
+        orig_live = bot.LIVE_MODE
+        orig_poll = bot._poll_order_fill
+        try:
+            bot.LIVE_MODE = True
+            bot._poll_order_fill = lambda fyers, oid, timeout_sec=bot.ORDER_FILL_TIMEOUT_SEC: ("FILLED", 150.0, "ok")
+            mf = MockOrdersFyers()
+
+            ok_in, px_in = bot.execute_verified_entry(mf, "NSE:NIFTY26D2925500CE", 65, 150.0, "CCV32_CE")
+            self.assertTrue(ok_in)
+            self.assertEqual(px_in, 150.0)
+
+            ok_out, px_out = bot.execute_safe_exit(mf, "NSE:NIFTY26D2925500CE", 65, 150.0, "CCV32_EXIT")
+            self.assertTrue(ok_out)
+            self.assertEqual(px_out, 150.0)
+
+            self.assertEqual(len(captured_payloads), 3)  # Entry Limit + Exit Limit + Exit Market fallback
+            for payload in captured_payloads:
+                tag = payload["orderTag"]
+                self.assertIsNotNone(re.fullmatch(r"[A-Za-z0-9]{1,30}", tag), f"Invalid orderTag: {tag!r}")
+                self.assertNotEqual(tag.lower(), "untagged")
+                self.assertEqual(payload["qty"] % 65, 0)
+                if payload["type"] == 2:
+                    self.assertEqual(payload["limitPrice"], 0)
+                    self.assertEqual(payload["stopPrice"], 0)
+                elif payload["type"] == 1:
+                    self.assertGreater(payload["limitPrice"], 0)
+                    self.assertEqual(payload["stopPrice"], 0)
+            self.assertEqual([p["orderTag"] for p in captured_payloads], ["CCV32CE", "CCV32EXIT", "CleanCoreMktExit"])
+        finally:
+            bot.LIVE_MODE = orig_live
+            bot._poll_order_fill = orig_poll
 
 
 if __name__ == "__main__":
