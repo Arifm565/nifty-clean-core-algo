@@ -6,6 +6,7 @@ Virgin CPR zones, deterministic cross-index bias, and trade-time CPR verdicts fo
 
 import html
 import logging
+import math
 from datetime import date, datetime, timedelta
 
 import pandas as pd
@@ -391,7 +392,7 @@ def get_index_bias(df_ind: pd.DataFrame | None, blueprint: dict | None) -> str:
       - 'BEAR' if close < bc and ema5 < ema15
       - else 'MIXED'
     """
-    if df_ind is None or df_ind.empty or not blueprint or "daily" not in blueprint:
+    if df_ind is None or df_ind.empty or not isinstance(blueprint, dict) or not isinstance(blueprint.get("daily"), dict):
         return "MIXED"
     daily = blueprint["daily"]
     bc = daily.get("bc")
@@ -399,22 +400,32 @@ def get_index_bias(df_ind: pd.DataFrame | None, blueprint: dict | None) -> str:
     if bc is None or tc is None:
         return "MIXED"
     bc_f, tc_f = float(bc), float(tc)
+    if not (math.isfinite(bc_f) and math.isfinite(tc_f)):
+        return "MIXED"
 
     row = df_ind.iloc[-1]
     close_val = row.get("close")
-    ema5_val = row.get("ema5")
-    ema15_val = row.get("ema15")
-    vwap_val = row.get("eff_vwap")
-    if pd.isna(close_val) or pd.isna(ema5_val) or pd.isna(ema15_val):
+    if pd.isna(close_val):
         return "MIXED"
-
     close_f = float(close_val)
-    ema5_f = float(ema5_val)
-    ema15_f = float(ema15_val)
+    if not math.isfinite(close_f):
+        return "MIXED"
 
     if bc_f <= close_f <= tc_f:
         return "INSIDE_CPR"
-    if close_f > tc_f and ema5_f > ema15_f and (not pd.isna(vwap_val)) and close_f > float(vwap_val):
+
+    ema5_val = row.get("ema5")
+    ema15_val = row.get("ema15")
+    vwap_val = row.get("eff_vwap")
+    if pd.isna(ema5_val) or pd.isna(ema15_val):
+        return "MIXED"
+
+    ema5_f = float(ema5_val)
+    ema15_f = float(ema15_val)
+    if not (math.isfinite(ema5_f) and math.isfinite(ema15_f)):
+        return "MIXED"
+
+    if close_f > tc_f and ema5_f > ema15_f and (not pd.isna(vwap_val)) and math.isfinite(float(vwap_val)) and close_f > float(vwap_val):
         return "BULL"
     if close_f < bc_f and ema5_f < ema15_f:
         return "BEAR"
@@ -441,11 +452,19 @@ def evaluate_combined_verdict(
       5. Cross-index conflict -> "🟡 CAUTION — INDEX DIVERGENCE"
       6. Else -> "🟢 ACTIONABLE CE" / "🔴 ACTIONABLE PE" (or "📝 OBSERVE ONLY (Wednesday / Out-of-Slot)")
     """
-    if not blueprint or "daily" not in blueprint:
+    side_norm = str(side or "").strip().upper()
+    other_bias = str(other_index_bias or "").strip().upper()
+
+    if (
+        not isinstance(blueprint, dict)
+        or not isinstance(blueprint.get("daily"), dict)
+        or blueprint["daily"].get("bc") is None
+        or blueprint["daily"].get("tc") is None
+    ):
         if fomo_locked:
             return "🚫 FOMO LOCK — MOVE DONE (DO NOT CHASE)"
-        if (side == "CE" and other_index_bias in ("BEAR", "INSIDE_CPR")) or (
-            side == "PE" and other_index_bias in ("BULL", "INSIDE_CPR")
+        if (side_norm == "CE" and other_bias in ("BEAR", "INSIDE_CPR")) or (
+            side_norm == "PE" and other_bias in ("BULL", "INSIDE_CPR")
         ):
             return "🟡 CAUTION — INDEX DIVERGENCE"
         if not in_test_b_slot:
@@ -453,7 +472,11 @@ def evaluate_combined_verdict(
         return "🟡 CAUTION — CPR UNAVAILABLE"
 
     spot = float(spot_ltp)
-    atr_val = float(atr14) if atr14 is not None else 0.0
+    atr_val = (
+        float(atr14)
+        if (atr14 is not None and pd.notna(atr14) and math.isfinite(float(atr14)))
+        else 0.0
+    )
     daily = blueprint["daily"]
     bc = float(daily["bc"])
     tc = float(daily["tc"])
@@ -467,10 +490,10 @@ def evaluate_combined_verdict(
 
     if atr_val > 0:
         chase_limit = float(max_chase_atr) * atr_val
-        if (side == "CE" and (spot - tc) > chase_limit) or (side == "PE" and (bc - spot) > chase_limit):
+        if (side_norm == "CE" and (spot - tc) > chase_limit) or (side_norm == "PE" and (bc - spot) > chase_limit):
             return "🟡 CAUTION — CHASED"
 
-    if side == "CE":
+    if side_norm == "CE":
         obs_vals = [float(daily[k]) for k in ("r1", "pdh") if daily.get(k) is not None and float(daily[k]) > spot]
         nearest_dist = min(val - spot for val in obs_vals) if obs_vals else None
     else:
@@ -483,14 +506,14 @@ def evaluate_combined_verdict(
     if width_label in ("WIDE", "FLAT_INVALID") or tight_obstacle:
         return "🟡 CAUTION — TIGHT OBSTACLE / WIDE CPR"
 
-    if (side == "CE" and other_index_bias in ("BEAR", "INSIDE_CPR")) or (
-        side == "PE" and other_index_bias in ("BULL", "INSIDE_CPR")
+    if (side_norm == "CE" and other_bias in ("BEAR", "INSIDE_CPR")) or (
+        side_norm == "PE" and other_bias in ("BULL", "INSIDE_CPR")
     ):
         return "🟡 CAUTION — INDEX DIVERGENCE"
 
     if not in_test_b_slot:
         return "📝 OBSERVE ONLY (Wednesday / Out-of-Slot)"
-    return "🟢 ACTIONABLE CE" if side == "CE" else "🔴 ACTIONABLE PE"
+    return "🟢 ACTIONABLE CE" if side_norm == "CE" else "🔴 ACTIONABLE PE"
 
 
 def format_cpr_blueprint_card(symbol: str, blueprint: dict) -> str:
@@ -535,7 +558,8 @@ def format_cpr_blueprint_card(symbol: str, blueprint: dict) -> str:
             if v_bc is None or v_tc is None:
                 continue
             v_bc_f, v_tc_f = float(v_bc), float(v_tc)
-            band_dist = 0.0 if (v_bc_f <= pivot_val <= v_tc_f) else min(abs(pivot_val - v_bc_f), abs(pivot_val - v_tc_f))
+            lo_v, hi_v = min(v_bc_f, v_tc_f), max(v_bc_f, v_tc_f)
+            band_dist = 0.0 if (lo_v <= pivot_val <= hi_v) else min(abs(pivot_val - lo_v), abs(pivot_val - hi_v))
             if (band_dist / pivot_val) <= 0.01:
                 near_virgins.append((band_dist, v))
         if near_virgins:

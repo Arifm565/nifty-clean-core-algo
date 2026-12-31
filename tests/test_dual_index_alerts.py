@@ -754,6 +754,227 @@ class TestDualIndexAlertsAndFomo(unittest.TestCase):
             bot.fetch_completed_15m_candles = orig_fetch
             bot.time.sleep = orig_sleep
 
+    def test_run_bot_loop_reuses_health_and_fomo_lock_never_blocks_test_b(self):
+        orig_state = bot.STATE_PATH
+        orig_csv = bot.HEALTH_JOURNAL_CSV
+        orig_tg = bot.send_telegram
+        orig_fetch = bot.fetch_completed_15m_candles
+        orig_sleep = bot.time.sleep
+        orig_dt = bot.datetime
+        orig_audit = bot.audit_recent_signals
+        orig_tm = bot.TokenManager
+        orig_live = bot.LIVE_MODE
+        orig_fomo = bot.FOMO_LOCK_ENABLED
+
+        sent_msgs = []
+        bot.send_telegram = lambda m: (sent_msgs.append(m), True)[1]
+        bot.LIVE_MODE = False
+        bot.FOMO_LOCK_ENABLED = True
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                bot.STATE_PATH = os.path.join(tmpdir, "bot_state.json")
+                bot.HEALTH_JOURNAL_CSV = os.path.join(tmpdir, "health_gate_journal.csv")
+
+                # Thursday 11:30:05 IST -> Test-B window active, NIFTY S1 already hit (FOMO Lock active!)
+                fixed_now = orig_dt(2026, 12, 31, 11, 30, 5, tzinfo=bot.IST)
+
+                class FakeDatetime(orig_dt):
+                    @classmethod
+                    def now(cls, tz=None):
+                        return fixed_now
+
+                state_seed = bot._default_bot_state("2026-12-31")
+                state_seed["last_cpr_date"] = "2026-12-31"
+                state_seed["last_cpr_attempt_date"] = "2026-12-31"
+                state_seed["last_weather_date"] = "2026-12-31"
+                state_seed["cpr_blueprints"] = {
+                    "NSE:NIFTY50-INDEX": {
+                        "daily": {
+                            "pdh": 25800.0, "pdl": 25550.0, "pdc": 25600.0,
+                            "pivot": 25650.0, "bc": 25620.0, "tc": 25680.0,
+                            "width": 60.0, "r1": 25750.0, "s1": 25500.0,
+                        },
+                        "width_label": "NORMAL",
+                    },
+                    "BSE:SENSEX-INDEX": {
+                        "daily": {
+                            "pdh": 84500.0, "pdl": 83800.0, "pdc": 83950.0,
+                            "pivot": 84083.3, "bc": 84016.7, "tc": 84150.0,
+                            "width": 133.3, "r1": 84366.7, "s1": 83666.7,
+                        },
+                        "width_label": "NORMAL",
+                    },
+                }
+                bot.save_bot_state(state_seed)
+
+                # Build NIFTY with an earlier S1 touch (25495 <= 25500) AND an 11:15 PE signal,
+                # and SENSEX with a clean 11:15 PE signal (no S1 touch yet).
+                t0 = orig_dt(2026, 12, 30, 9, 15, tzinfo=bot.IST)
+                n_bars = _generate_warmup_bars(t0, 34, base_price=25670.0, step=-2.0, spread=8.0)
+                s_bars = _generate_warmup_bars(t0, 34, base_price=84150.0, step=-6.0, spread=20.0)
+                n_bars.append((orig_dt(2026, 12, 31, 10, 45, tzinfo=bot.IST), n_bars[-1][4], n_bars[-1][4] + 4.0, 25495.0, n_bars[-1][4] - 2.0))
+                s_bars.append((orig_dt(2026, 12, 31, 10, 45, tzinfo=bot.IST), s_bars[-1][4], s_bars[-1][4] + 10.0, s_bars[-1][4] - 20.0, s_bars[-1][4] - 10.0))
+                n_pb, n_sig = _make_pe_signal_pair(
+                    n_bars[-1][4],
+                    orig_dt(2026, 12, 31, 11, 0, tzinfo=bot.IST),
+                    orig_dt(2026, 12, 31, 11, 15, tzinfo=bot.IST),
+                    scale=0.6,
+                )
+                s_pb, s_sig = _make_pe_signal_pair(
+                    s_bars[-1][4],
+                    orig_dt(2026, 12, 31, 11, 0, tzinfo=bot.IST),
+                    orig_dt(2026, 12, 31, 11, 15, tzinfo=bot.IST),
+                    scale=1.5,
+                )
+                n_bars.extend([n_pb, n_sig])
+                s_bars.extend([s_pb, s_sig])
+                df_n = _build_15m_df(n_bars)
+                df_s = _build_15m_df(s_bars)
+
+                fyers = MockDualIndexFyers(nifty_opt_ltp=160.0)
+
+                class FakeTokenManager:
+                    loaded_token = "tok123"
+                    def ensure_valid_fyers_client(self, now_ist, notify_telegram=True):
+                        return fyers
+
+                def fake_fetch(fy, symbol=bot.SPOT_SYMBOL, lookback_days=10):
+                    return df_s if symbol == "BSE:SENSEX-INDEX" else df_n
+
+                sleep_calls = {"n": 0}
+                def fake_sleep(sec):
+                    sleep_calls["n"] += 1
+                    # Break cleanly on the end-of-iteration sleep after 1 full bar + exec pass
+                    if sec >= 1.0:
+                        raise KeyboardInterrupt()
+
+                bot.datetime = FakeDatetime
+                bot.TokenManager = FakeTokenManager
+                bot.audit_recent_signals = lambda fy, days=1, send_tg=False: []
+                bot.fetch_completed_15m_candles = fake_fetch
+                bot.time.sleep = fake_sleep
+
+                bot.run_bot()
+
+                # 1. Exactly 3 optionchain calls:
+                #    - 1 in _select_option_for_journal_with_expiry
+                #    - 1 in evaluate_buyer_health (from journal; REUSED by need_exec!)
+                #    - 1 in _select_option_contract_with_expiry
+                #    ZERO duplicate evaluate_buyer_health optionchain/depth calls!
+                self.assertEqual(len(fyers.optionchain_calls), 3)
+                self.assertEqual(len(fyers.depth_calls), 1)
+                self.assertEqual(fyers.place_order_calls, [])
+
+                # 2. FOMO Lock alerted + IGNORED NIFTY alert sent + SENSEX fresh card sent,
+                #    AND Test-B paper trade STILL executed!
+                joined = "\n---\n".join(sent_msgs)
+                self.assertIn("FOMO LOCK ON — NIFTY 50 BEAR MOVE DONE", joined)
+                self.assertIn("NIFTY 50 — PE IGNORED", joined)
+                self.assertIn("SENSEX — PE SETUP (11:15 IST) [READ-ONLY]", joined)
+                self.assertIn("BUY PE EXECUTED (PAPER)", joined)
+
+                final_state = bot.load_bot_state("2026-12-31")
+                self.assertIsNotNone(final_state["active_trade"])
+                self.assertEqual(final_state["active_trade"]["side"], "PE")
+                self.assertEqual(final_state["last_checked_bar"], n_sig[0].isoformat())
+        finally:
+            bot.STATE_PATH = orig_state
+            bot.HEALTH_JOURNAL_CSV = orig_csv
+            bot.send_telegram = orig_tg
+            bot.fetch_completed_15m_candles = orig_fetch
+            bot.time.sleep = orig_sleep
+            bot.datetime = orig_dt
+            bot.audit_recent_signals = orig_audit
+            bot.TokenManager = orig_tm
+            bot.LIVE_MODE = orig_live
+            bot.FOMO_LOCK_ENABLED = orig_fomo
+
+    def test_upgrade_restart_dedupes_nifty_while_scanning_sensex_and_custom_symbols(self):
+        orig_state = bot.STATE_PATH
+        orig_csv = bot.HEALTH_JOURNAL_CSV
+        orig_tg = bot.send_telegram
+        orig_syms = bot.ALERT_SCAN_SYMBOLS
+        sent_msgs = []
+        bot.send_telegram = lambda m: (sent_msgs.append(m), True)[1]
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                bot.STATE_PATH = os.path.join(tmpdir, "bot_state.json")
+                bot.HEALTH_JOURNAL_CSV = os.path.join(tmpdir, "health_gate_journal.csv")
+
+                t0 = datetime.datetime(2026, 12, 30, 9, 15, tzinfo=bot.IST)
+                n_bars = _generate_warmup_bars(t0, 34, base_price=25670.0, step=-2.0, spread=8.0)
+                s_bars = _generate_warmup_bars(t0, 34, base_price=84150.0, step=-6.0, spread=20.0)
+                n_bars.append((datetime.datetime(2026, 12, 31, 10, 45, tzinfo=bot.IST), n_bars[-1][4], n_bars[-1][4] + 4.0, n_bars[-1][4] - 8.0, n_bars[-1][4] - 4.0))
+                s_bars.append((datetime.datetime(2026, 12, 31, 10, 45, tzinfo=bot.IST), s_bars[-1][4], s_bars[-1][4] + 10.0, s_bars[-1][4] - 20.0, s_bars[-1][4] - 10.0))
+                n_pb, n_sig = _make_pe_signal_pair(
+                    n_bars[-1][4],
+                    datetime.datetime(2026, 12, 31, 11, 0, tzinfo=bot.IST),
+                    datetime.datetime(2026, 12, 31, 11, 15, tzinfo=bot.IST),
+                    scale=0.6,
+                )
+                s_pb, s_sig = _make_pe_signal_pair(
+                    s_bars[-1][4],
+                    datetime.datetime(2026, 12, 31, 11, 0, tzinfo=bot.IST),
+                    datetime.datetime(2026, 12, 31, 11, 15, tzinfo=bot.IST),
+                    scale=1.5,
+                )
+                n_bars.extend([n_pb, n_sig])
+                s_bars.extend([s_pb, s_sig])
+                df_n = _build_15m_df(n_bars)
+                df_s = _build_15m_df(s_bars)
+                bar_iso = n_sig[0].isoformat()
+
+                # 1. Legacy mid-day upgrade: last_journal_bar already set, last_alert_bar_by_symbol empty
+                bot.atomic_write_json(bot.STATE_PATH, {
+                    "date": "2026-12-31",
+                    "active_trade": None,
+                    "daily_locked": False,
+                    "last_journal_bar": bar_iso,
+                    "cpr_blueprints": {
+                        "NSE:NIFTY50-INDEX": {"daily": {"bc": 25620.0, "tc": 25680.0, "r1": 25750.0, "s1": 25500.0}, "width_label": "NORMAL"},
+                        "BSE:SENSEX-INDEX": {"daily": {"bc": 84016.7, "tc": 84150.0, "r1": 84366.7, "s1": 83666.7}, "width_label": "NORMAL"},
+                    },
+                })
+                state = bot.load_bot_state("2026-12-31")
+                fyers = MockDualIndexFyers()
+                bot.process_dual_index_alerts(
+                    fyers, df_n, state, datetime.datetime(2026, 12, 31, 11, 30, 5, tzinfo=bot.IST),
+                    prefetched_dfs={"BSE:SENSEX-INDEX": df_s},
+                )
+                # Only SENSEX fires; NIFTY is NOT duplicated on upgrade restart!
+                self.assertEqual(len(sent_msgs), 1)
+                self.assertIn("SENSEX — PE SETUP", sent_msgs[0])
+                self.assertIn("Sync: NIFTY BEAR ✅", sent_msgs[0])
+                self.assertEqual(state["last_alert_bar_by_symbol"]["NSE:NIFTY50-INDEX"], bar_iso)
+
+                # 2. Custom ALERT_SCAN_SYMBOLS omitting NIFTY still computes NIFTY sync bias for SENSEX
+                sent_msgs.clear()
+                bot.ALERT_SCAN_SYMBOLS = ["BSE:SENSEX-INDEX"]
+                state2 = bot.load_bot_state("2026-12-31")
+                state2["last_alert_bar_by_symbol"] = {}
+                state2["alerted_dirs_by_symbol"] = {}
+                bot.process_dual_index_alerts(
+                    fyers, df_n, state2, datetime.datetime(2026, 12, 31, 11, 30, 5, tzinfo=bot.IST),
+                    prefetched_dfs={"BSE:SENSEX-INDEX": df_s},
+                )
+                self.assertEqual(len(sent_msgs), 1)
+                self.assertIn("Sync: NIFTY BEAR ✅", sent_msgs[0])
+
+                # 3. FLAT_INVALID blueprint must not falsely trip FOMO Lock
+                flat_bp = {"daily": {"bc": 25500.0, "tc": 25500.0, "r1": 25500.0, "s1": 25500.0}, "width_label": "FLAT_INVALID"}
+                self.assertEqual(bot.update_fomo_state_from_bars("NSE:NIFTY50-INDEX", df_n, flat_bp, state2, datetime.date(2026, 12, 31)), [])
+
+                # 4. Health note summarizes missing Delta/Theta accurately
+                note = bot._summarize_health_note("UNHEALTHY", "UNHEALTHY", ["Delta unavailable", "Theta/LTP unavailable"])
+                self.assertIn("Option delta unavailable", note)
+                self.assertIn("Option theta unavailable", note)
+                self.assertNotIn("outside 0.45-0.65", note)
+        finally:
+            bot.STATE_PATH = orig_state
+            bot.HEALTH_JOURNAL_CSV = orig_csv
+            bot.send_telegram = orig_tg
+            bot.ALERT_SCAN_SYMBOLS = orig_syms
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

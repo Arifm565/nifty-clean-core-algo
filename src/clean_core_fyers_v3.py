@@ -286,7 +286,7 @@ def load_bot_state(today_str: str) -> dict:
             "last_weather_date": saved.get("last_weather_date"),
             "last_weather_regime": saved.get("last_weather_regime"),
             "daily_quota_alert_date": saved.get("daily_quota_alert_date"),
-            "last_alert_bar_by_symbol": {str(k): str(v) for k, v in raw_bars.items()} if isinstance(raw_bars, dict) else {},
+            "last_alert_bar_by_symbol": {str(k): str(v) for k, v in raw_bars.items() if v is not None} if isinstance(raw_bars, dict) else {},
             "alerted_dirs_by_symbol": _normalize_alert_dirs(saved.get("alerted_dirs_by_symbol")),
             "fomo_state": _normalize_fomo_state(saved.get("fomo_state")),
         }
@@ -1562,7 +1562,8 @@ def compute_effective_option_sl(
     delta_approx: float = 0.50,
 ) -> tuple[float, float, float]:
     """Returns (effective_opt_sl, hardcap_sl, est_spot_opt_sl) using strictest max()."""
-    hard_cap_per_pt = max_loss_rs / qty
+    qty_val = max(1, int(qty))
+    hard_cap_per_pt = max_loss_rs / qty_val
     hardcap_sl = round(max(0.05, float(opt_ltp) - hard_cap_per_pt), 2)
     est_spot_opt_sl = round(
         max(0.05, float(opt_ltp) - (abs(float(spot_entry) - float(spot_sl)) * delta_approx)), 2
@@ -1618,12 +1619,16 @@ def _summarize_health_note(
                 short = "Bid-ask spread unavailable"
             elif "IV crush" in r:
                 short = "India VIX dropping sharply (IV crush risk)"
+            elif "Delta unavailable" in r:
+                short = "Option delta unavailable"
             elif "Delta" in r and "Theta" not in r:
                 short = "Option delta outside 0.45-0.65"
+            elif "Theta/LTP unavailable" in r:
+                short = "Option theta unavailable"
             elif "Theta" in r:
                 short = "High daily time-decay (theta)"
             else:
-                short = r
+                short = r if len(r) <= 100 else (r[:97] + "...")
             if short not in seen:
                 seen.add(short)
                 parts.append(short)
@@ -1654,7 +1659,10 @@ def update_fomo_state_from_bars(
     """
     if df_sym is None or df_sym.empty or not isinstance(blueprint, dict) or not isinstance(blueprint.get("daily"), dict):
         return []
-    today_bars = df_sym[df_sym["dt"].dt.date == today_date]
+    if blueprint.get("width_label") == "FLAT_INVALID":
+        return []
+    target_d = today_date.date() if isinstance(today_date, datetime) else today_date
+    today_bars = df_sym[df_sym["dt"].dt.date == target_d]
     if today_bars.empty:
         return []
 
@@ -1989,11 +1997,11 @@ def process_dual_index_alerts(
     ind_frames: dict[str, pd.DataFrame] = {}
     biases: dict[str, str] = {}
 
-    if SPOT_SYMBOL in ALERT_SCAN_SYMBOLS and nifty_df is not None and not nifty_df.empty:
-        if nifty_df.iloc[-1]["dt"].date() == today_date:
+    if nifty_df is not None and not nifty_df.empty and nifty_df.iloc[-1]["dt"].date() == today_date:
+        ind_frames[SPOT_SYMBOL] = prepare_indicators(nifty_df)
+        biases[SPOT_SYMBOL] = cpr_scanner.get_index_bias(ind_frames[SPOT_SYMBOL], blueprints.get(SPOT_SYMBOL))
+        if SPOT_SYMBOL in ALERT_SCAN_SYMBOLS:
             raw_frames[SPOT_SYMBOL] = nifty_df
-            ind_frames[SPOT_SYMBOL] = prepare_indicators(nifty_df)
-            biases[SPOT_SYMBOL] = cpr_scanner.get_index_bias(ind_frames[SPOT_SYMBOL], blueprints.get(SPOT_SYMBOL))
 
     for sym in ALERT_SCAN_SYMBOLS:
         if sym == SPOT_SYMBOL:
@@ -2037,8 +2045,12 @@ def process_dual_index_alerts(
         sym_bar_iso = sym_bar_dt.isoformat()
 
         if sym == SPOT_SYMBOL:
-            already_done = (last_bars.get(sym) == sym_bar_iso) and (state.get("last_journal_bar") == sym_bar_iso)
+            already_done = (last_bars.get(sym) == sym_bar_iso) or (state.get("last_journal_bar") == sym_bar_iso)
             if already_done:
+                if last_bars.get(sym) != sym_bar_iso or state.get("last_journal_bar") != sym_bar_iso:
+                    last_bars[sym] = sym_bar_iso
+                    state["last_journal_bar"] = sym_bar_iso
+                    save_bot_state(state)
                 continue
             bar_ev = evaluate_bar(ind_df, len(ind_df) - 1)
             raw_lbl = bar_ev["raw_signal"] or "NONE"
@@ -2893,7 +2905,7 @@ def run_bot():
 
                             if need_exec:
                                 signal, bar_ev = evaluate_signal(df)
-                                if not need_journal:
+                                if not (need_journal and SPOT_SYMBOL in ALERT_SCAN_SYMBOLS):
                                     if bar_ev:
                                         raw_lbl = bar_ev["raw_signal"] or "NONE"
                                         status_note = bar_ev["slot_reason"] if bar_ev["raw_signal"] else f"Failed={bar_ev['failed_checks']}"

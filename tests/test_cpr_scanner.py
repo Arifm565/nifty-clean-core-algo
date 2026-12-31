@@ -278,6 +278,31 @@ class TestCPRScannerAndGate2(unittest.TestCase):
             bot.STATE_PATH = orig_state
             bot.HEALTH_JOURNAL_CSV = orig_csv
 
+    def test_bias_and_verdict_edge_cases(self):
+        cpr = cpr_scanner.compute_cpr_levels(25761.15, 25532.85, 25562.55)
+        bp = {"daily": cpr, "width_label": "NORMAL"}
+        # None / empty / malformed blueprint -> MIXED without crashing
+        self.assertEqual(cpr_scanner.get_index_bias(pd.DataFrame(), bp), "MIXED")
+        self.assertEqual(cpr_scanner.get_index_bias(pd.DataFrame([{"close": 25620.0}]), None), "MIXED")
+        self.assertEqual(cpr_scanner.get_index_bias(pd.DataFrame([{"close": 25620.0}]), {"daily": None}), "MIXED")
+        # Inside CPR even if EMA5/EMA15 are NaN
+        df_nan_ema = pd.DataFrame([{"close": 25620.0, "ema5": float("nan"), "ema15": float("nan"), "eff_vwap": float("nan")}])
+        self.assertEqual(cpr_scanner.get_index_bias(df_nan_ema, bp), "INSIDE_CPR")
+
+        # Verdict handles malformed blueprint, NaN/None ATR, and lowercase inputs cleanly
+        self.assertEqual(
+            cpr_scanner.evaluate_combined_verdict(25660.0, "ce", None, {"daily": None}, "bull", False),
+            "🟡 CAUTION — CPR UNAVAILABLE",
+        )
+        self.assertEqual(
+            cpr_scanner.evaluate_combined_verdict(25660.0, "ce", float("nan"), bp, "bull", False),
+            "🟢 ACTIONABLE CE",
+        )
+        self.assertEqual(
+            cpr_scanner.evaluate_combined_verdict(25565.0, "pe", 40.0, bp, "bull", False),
+            "🟡 CAUTION — INDEX DIVERGENCE",
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
