@@ -68,8 +68,79 @@ class TestCPRScannerAndGate2(unittest.TestCase):
         self.assertIn(bp["relation"], ("ASCENDING", "OVERLAPPING_UP", "INSIDE_VALUE", "OUTSIDE_VALUE", "OVERLAPPING_DOWN", "DESCENDING"))
 
         card = cpr_scanner.format_cpr_blueprint_card("NSE:NIFTY50-INDEX", bp)
-        self.assertIn("No-Trade Chop Zone", card)
-        self.assertIn("Virgin CPRs", card)
+        self.assertIn("📌 <b>NIFTY 50</b>", card)
+        self.assertIn("No-Trade Zone:", card)
+        self.assertIn("Bull Above:", card)
+        self.assertIn("Bear Below:", card)
+        self.assertNotIn("Weekly", card)
+        self.assertNotIn("Monthly", card)
+        self.assertNotIn("p", card.split("No-Trade Zone")[0].lower().replace("cpr", "").replace("pt", ""))
+        # 2026-11-02 Virgin CPR [25000, 25020] is 1.60% away from Pivot 25426.67 (> 1.0%) -> omitted
+        self.assertNotIn("Virgin CPR", card)
+        self.assertLess(len(card), 3500)
+
+        # Virgin CPR within 1.0% of daily Pivot MUST appear in 1 short line
+        bp_near = dict(bp, virgin_cprs=[{"source_date": "2026-11-02", "active_date": "2026-11-03", "bc": 25360.0, "pivot": 25370.0, "tc": 25380.0}])
+        card_near = cpr_scanner.format_cpr_blueprint_card("NSE:NIFTY50-INDEX", bp_near)
+        self.assertIn("Virgin CPR:", card_near)
+        self.assertIn("25,360 – 25,380", card_near)
+        self.assertLess(len(card_near), 3500)
+
+    def test_get_index_bias_all_branches(self):
+        cpr = cpr_scanner.compute_cpr_levels(25761.15, 25532.85, 25562.55)  # bc=25590.70, tc=25647.00
+        bp = {"daily": cpr}
+        # 1. INSIDE_CPR
+        df_in = pd.DataFrame([{"close": 25620.0, "ema5": 25630.0, "ema15": 25610.0, "eff_vwap": 25600.0}])
+        self.assertEqual(cpr_scanner.get_index_bias(df_in, bp), "INSIDE_CPR")
+        # 2. BULL (close > tc, ema5 > ema15, close > eff_vwap)
+        df_bull = pd.DataFrame([{"close": 25660.0, "ema5": 25655.0, "ema15": 25640.0, "eff_vwap": 25650.0}])
+        self.assertEqual(cpr_scanner.get_index_bias(df_bull, bp), "BULL")
+        # 3. Close > tc, ema5 > ema15, but close <= eff_vwap -> MIXED
+        df_vwap_fail = pd.DataFrame([{"close": 25660.0, "ema5": 25655.0, "ema15": 25640.0, "eff_vwap": 25670.0}])
+        self.assertEqual(cpr_scanner.get_index_bias(df_vwap_fail, bp), "MIXED")
+        # 4. BEAR (close < bc, ema5 < ema15; no VWAP condition)
+        df_bear = pd.DataFrame([{"close": 25550.0, "ema5": 25560.0, "ema15": 25580.0, "eff_vwap": 25540.0}])
+        self.assertEqual(cpr_scanner.get_index_bias(df_bear, bp), "BEAR")
+
+    def test_combined_verdict_strict_precedence(self):
+        cpr = cpr_scanner.compute_cpr_levels(25761.15, 25532.85, 25562.55)  # bc=25590.70, tc=25647.00, r1=25704.85, s1=25476.55
+        bp_norm = {"daily": cpr, "width_label": "NORMAL"}
+        bp_wide = {"daily": cpr, "width_label": "WIDE"}
+
+        # 1. INSIDE_CPR beats FOMO_LOCK, WIDE, DIVERGENCE
+        v1 = cpr_scanner.evaluate_combined_verdict(25620.0, "CE", 40.0, bp_wide, "BEAR", fomo_locked=True)
+        self.assertEqual(v1, "⛔ SKIP — INSIDE CPR (CHOP)")
+
+        # 2. FOMO_LOCK beats CHASED, WIDE, DIVERGENCE
+        v2 = cpr_scanner.evaluate_combined_verdict(25720.0, "CE", 40.0, bp_wide, "BEAR", fomo_locked=True, max_chase_atr=1.20)
+        self.assertEqual(v2, "🚫 FOMO LOCK — MOVE DONE (DO NOT CHASE)")
+
+        # 3. CHASED beats WIDE/OBSTACLE and DIVERGENCE (25700 - 25647 = 53 > 1.20 * 40 = 48)
+        v3 = cpr_scanner.evaluate_combined_verdict(25700.0, "CE", 40.0, bp_wide, "BEAR", fomo_locked=False, max_chase_atr=1.20)
+        self.assertEqual(v3, "🟡 CAUTION — CHASED")
+
+        # 4. WIDE / TIGHT OBSTACLE beats DIVERGENCE
+        v4_wide = cpr_scanner.evaluate_combined_verdict(25660.0, "CE", 40.0, bp_wide, "BEAR", fomo_locked=False)
+        self.assertEqual(v4_wide, "🟡 CAUTION — TIGHT OBSTACLE / WIDE CPR")
+        # Tight obstacle: 25680 is 24.85pt from R1=25704.85 (< 0.75 * 40 = 30pt)
+        v4_tight = cpr_scanner.evaluate_combined_verdict(25680.0, "CE", 40.0, bp_norm, "BEAR", fomo_locked=False, min_obstacle_atr=0.75)
+        self.assertEqual(v4_tight, "🟡 CAUTION — TIGHT OBSTACLE / WIDE CPR")
+
+        # 5. INDEX DIVERGENCE beats ACTIONABLE (spot=25565 is 32.15pt above PDL=25532.85 >= 0.75*40=30pt)
+        v5_ce = cpr_scanner.evaluate_combined_verdict(25660.0, "CE", 40.0, bp_norm, "BEAR", fomo_locked=False)
+        self.assertEqual(v5_ce, "🟡 CAUTION — INDEX DIVERGENCE")
+        v5_pe = cpr_scanner.evaluate_combined_verdict(25565.0, "PE", 40.0, bp_norm, "BULL", fomo_locked=False)
+        self.assertEqual(v5_pe, "🟡 CAUTION — INDEX DIVERGENCE")
+        v5_in = cpr_scanner.evaluate_combined_verdict(25565.0, "PE", 40.0, bp_norm, "INSIDE_CPR", fomo_locked=False)
+        self.assertEqual(v5_in, "🟡 CAUTION — INDEX DIVERGENCE")
+
+        # 6. ACTIONABLE CE / PE and OBSERVE ONLY when out-of-slot
+        v6_ce = cpr_scanner.evaluate_combined_verdict(25660.0, "CE", 40.0, bp_norm, "BULL", fomo_locked=False)
+        self.assertEqual(v6_ce, "🟢 ACTIONABLE CE")
+        v6_pe = cpr_scanner.evaluate_combined_verdict(25565.0, "PE", 40.0, bp_norm, "BEAR", fomo_locked=False)
+        self.assertEqual(v6_pe, "🔴 ACTIONABLE PE")
+        v6_obs = cpr_scanner.evaluate_combined_verdict(25660.0, "CE", 40.0, bp_norm, "MIXED", fomo_locked=False, in_test_b_slot=False)
+        self.assertEqual(v6_obs, "📝 OBSERVE ONLY (Wednesday / Out-of-Slot)")
 
     def test_cpr_context_inside_tight_and_clear(self):
         cpr = cpr_scanner.compute_cpr_levels(25761.15, 25532.85, 25562.55)

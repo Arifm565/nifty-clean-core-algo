@@ -103,6 +103,11 @@ CPR_SYMBOLS = [s.strip() for s in os.getenv("CPR_SYMBOLS", "NSE:NIFTY50-INDEX,BS
 CPR_BLUEPRINT_HOUR = int(os.getenv("CPR_BLUEPRINT_HOUR", "9"))
 CPR_BLUEPRINT_MINUTE = int(os.getenv("CPR_BLUEPRINT_MINUTE", "10"))
 CPR_MIN_OBSTACLE_ATR = float(os.getenv("CPR_MIN_OBSTACLE_ATR", "0.75"))
+ALERT_SCAN_SYMBOLS = [
+    s.strip() for s in os.getenv("ALERT_SCAN_SYMBOLS", "NSE:NIFTY50-INDEX,BSE:SENSEX-INDEX").split(",") if s.strip()
+]
+CPR_MAX_CHASE_ATR = float(os.getenv("CPR_MAX_CHASE_ATR", "1.20"))
+FOMO_LOCK_ENABLED = os.getenv("FOMO_LOCK_ENABLED", "true").strip().lower() == "true"
 
 # Read-only 10:55 AM Option Chain Weather Card (reuses MAX_THETA_PCT_DAY)
 WEATHER_CARD_ENABLED = os.getenv("WEATHER_CARD_ENABLED", "true").strip().lower() == "true"
@@ -112,7 +117,7 @@ WEATHER_MIN_WALL_ROOM_PTS = float(os.getenv("WEATHER_MIN_WALL_ROOM_PTS", "150.0"
 WEATHER_CAUTIOUS_ROOM_PTS = float(os.getenv("WEATHER_CAUTIOUS_ROOM_PTS", "250.0"))
 WEATHER_IV_CRUSH_VIX_CHP = float(os.getenv("WEATHER_IV_CRUSH_VIX_CHP", "-8.0"))
 MARKET_HOLIDAYS = {d.strip() for d in os.getenv("MARKET_HOLIDAYS", "2026-12-25").split(",") if d.strip()}
-TELEGRAM_SAFE_MAX_CHARS = 3900
+TELEGRAM_SAFE_MAX_CHARS = 3500
 
 IST = pytz.timezone("Asia/Kolkata")
 
@@ -221,9 +226,54 @@ def read_json_safe(path: str) -> dict:
         return {}
 
 
+def _normalize_alert_dirs(raw) -> dict[str, dict[str, bool]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, bool]] = {}
+    for sym, entry in raw.items():
+        if isinstance(entry, dict):
+            out[str(sym)] = {"CE": bool(entry.get("CE", False)), "PE": bool(entry.get("PE", False))}
+    return out
+
+
+def _normalize_fomo_state(raw) -> dict[str, dict[str, bool]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, bool]] = {}
+    for sym, entry in raw.items():
+        if isinstance(entry, dict):
+            out[str(sym)] = {
+                "bull_done": bool(entry.get("bull_done", False)),
+                "bear_done": bool(entry.get("bear_done", False)),
+                "bull_alerted": bool(entry.get("bull_alerted", False)),
+                "bear_alerted": bool(entry.get("bear_alerted", False)),
+            }
+    return out
+
+
+def _default_bot_state(today_str: str) -> dict:
+    return {
+        "date": today_str,
+        "active_trade": None,
+        "daily_locked": False,
+        "last_checked_bar": None,
+        "last_journal_bar": None,
+        "last_cpr_date": None,
+        "last_cpr_attempt_date": None,
+        "cpr_blueprints": {},
+        "last_weather_date": None,
+        "last_weather_regime": None,
+        "daily_quota_alert_date": None,
+        "last_alert_bar_by_symbol": {},
+        "alerted_dirs_by_symbol": {},
+        "fomo_state": {},
+    }
+
+
 def load_bot_state(today_str: str) -> dict:
     saved = read_json_safe(STATE_PATH)
     if saved.get("date") == today_str:
+        raw_bars = saved.get("last_alert_bar_by_symbol")
         return {
             "date": today_str,
             "active_trade": saved.get("active_trade"),
@@ -236,26 +286,38 @@ def load_bot_state(today_str: str) -> dict:
             "last_weather_date": saved.get("last_weather_date"),
             "last_weather_regime": saved.get("last_weather_regime"),
             "daily_quota_alert_date": saved.get("daily_quota_alert_date"),
+            "last_alert_bar_by_symbol": {str(k): str(v) for k, v in raw_bars.items()} if isinstance(raw_bars, dict) else {},
+            "alerted_dirs_by_symbol": _normalize_alert_dirs(saved.get("alerted_dirs_by_symbol")),
+            "fomo_state": _normalize_fomo_state(saved.get("fomo_state")),
         }
-    fresh = {
-        "date": today_str,
-        "active_trade": None,
-        "daily_locked": False,
-        "last_checked_bar": None,
-        "last_journal_bar": None,
-        "last_cpr_date": None,
-        "last_cpr_attempt_date": None,
-        "cpr_blueprints": {},
-        "last_weather_date": None,
-        "last_weather_regime": None,
-        "daily_quota_alert_date": None,
-    }
+    fresh = _default_bot_state(today_str)
     atomic_write_json(STATE_PATH, fresh)
     return fresh
 
 
 def save_bot_state(state: dict):
     atomic_write_json(STATE_PATH, state)
+
+
+def format_ready_banner(now_ist: datetime, live_mode: bool | None = None) -> str:
+    """Format the crisp 3-line Telegram Startup / Ready Banner."""
+    is_live = LIVE_MODE if live_mode is None else bool(live_mode)
+    mode_lbl = "🔴 LIVE" if is_live else "🟡 PAPER"
+    date_lbl = now_ist.strftime("%d %b %Y")
+    if is_market_holiday(now_ist):
+        trade_today = "🚫 NO (Market Holiday)"
+    elif now_ist.weekday() == 2:
+        trade_today = "🚫 NO (Wednesday — Test-B Off)"
+    elif now_ist.weekday() in ALLOWED_WEEKDAYS:
+        trade_today = "✅ YES (11:00–12:59 IST)"
+    else:
+        trade_today = "🚫 NO (Weekend — Market Closed)"
+    pl_lbl = "ON" if TRAIL_SL_ENABLED else "OFF"
+    return (
+        f"<b>✅ BOT READY ({mode_lbl})</b> | {date_lbl}\n"
+        f"Token: OK | Trade Today: {trade_today}\n"
+        f"Max Risk Rule: {LOTS} Lot ({ORDER_QTY} Qty) | Hard SL: -₹{MAX_LOSS_RUPEES:,.0f} | ProfitLocker: {pl_lbl}"
+    )
 
 
 class TokenManager:
@@ -328,11 +390,7 @@ class TokenManager:
             self.bad_token = None
             logging.info(f"Connected to FYERS v3 as {name} ({mode_lbl})")
             if notify_telegram:
-                send_telegram(
-                    f"✅ <b>Clean Core v3.3 Ready ({mode_lbl})</b>\n"
-                    f"User: {name}\nQty: {ORDER_QTY} | Max Loss: ₹{MAX_LOSS_RUPEES:.0f} | "
-                    f"ProfitLocker: {'ON' if TRAIL_SL_ENABLED else 'OFF'}"
-                )
+                send_telegram(format_ready_banner(now_ist, live_mode=LIVE_MODE))
             return self.client
 
         logging.error(f"FYERS Auth Failed for candidate token: {resp}")
@@ -1295,39 +1353,85 @@ def _fmt_atm_greeks(label: str, leg: dict) -> str:
     return f"{label}: Δ {d_s} | Θ/d {th_s} | Θ%/d {thp_s} | IV {iv_s} | Γ {gm_s} | Vega {vg_s}"
 
 
-def format_weather_card(weather: dict, expiry_label: str) -> str:
-    """Format the concise HTML Telegram 10:55 AM Option Chain Weather Card."""
-    spot_s = f"{weather['spot']:,.1f}" if weather.get("spot") is not None else "N/A"
-    pcr_s = f"{weather['pcr']:.2f}" if weather.get("pcr") is not None else "N/A"
-    room_s = f"{weather['wall_room_pts']:.0f} pts" if weather.get("wall_room_pts") is not None else "N/A"
+def format_weather_card(
+    weather: dict,
+    expiry_label: str,
+    cpr_blueprint: dict | None = None,
+    now_ist: datetime | None = None,
+) -> str:
+    """Format the clean 10:55 IST Pre-Window Brief for Telegram."""
+    spot = weather.get("spot")
+    if spot is not None and isinstance(cpr_blueprint, dict) and isinstance(cpr_blueprint.get("daily"), dict):
+        d = cpr_blueprint["daily"]
+        bc_v = _safe_float(d.get("bc"))
+        tc_v = _safe_float(d.get("tc"))
+        if bc_v is not None and tc_v is not None:
+            if bc_v <= float(spot) <= tc_v:
+                cpr_pos = "Inside CPR"
+            elif float(spot) > tc_v:
+                cpr_pos = "Above CPR"
+            else:
+                cpr_pos = "Below CPR"
+            spot_s = f"{float(spot):,.0f} ({cpr_pos})"
+        else:
+            spot_s = f"{float(spot):,.0f}"
+    elif spot is not None:
+        spot_s = f"{float(spot):,.0f}"
+    else:
+        spot_s = "N/A"
+
     vix_ltp = weather.get("vix_ltp")
     vix_chp = weather.get("vix_chp")
-    vix_s = (
-        f"{vix_ltp:.2f} ({vix_chp:+.1f}%)" if (vix_ltp is not None and vix_chp is not None)
-        else (f"{vix_chp:+.1f}%" if vix_chp is not None else "N/A")
-    )
-    if weather.get("straddle") is not None and weather.get("implied_low") is not None and weather.get("implied_high") is not None:
-        straddle_s = f"₹{weather['straddle']:.2f} (Range: {weather['implied_low']:,.0f}–{weather['implied_high']:,.0f})"
+    if vix_ltp is not None and vix_chp is not None:
+        vix_s = f"{vix_ltp:.2f} ({vix_chp:+.1f}%)"
+    elif vix_chp is not None:
+        vix_s = f"{vix_chp:+.1f}%"
+    elif vix_ltp is not None:
+        vix_s = f"{vix_ltp:.2f}"
     else:
-        straddle_s = "N/A"
+        vix_s = "N/A"
+
+    sup_w = weather.get("sup_wall")
+    res_w = weather.get("res_wall")
+    pe_wall_s = f"{sup_w['strike']:,.0f}" if sup_w and sup_w.get("strike") is not None else "N/A"
+    ce_wall_s = f"{res_w['strike']:,.0f}" if res_w and res_w.get("strike") is not None else "N/A"
+    room_s = f"{weather['wall_room_pts']:.0f} pt room" if weather.get("wall_room_pts") is not None else "N/A room"
+
+    pcr_s = f"{weather['pcr']:.2f}" if weather.get("pcr") is not None else "N/A"
+    if weather.get("implied_low") is not None and weather.get("implied_high") is not None:
+        range_s = f"{weather['implied_low']:,.0f} – {weather['implied_high']:,.0f}"
+    else:
+        range_s = "N/A"
+
+    reasons = weather.get("reasons") or []
+    reason_s = html.escape("; ".join(str(r) for r in reasons)) if reasons else "Clean OI room and balanced premiums"
+
+    if now_ist is not None and is_market_holiday(now_ist):
+        plan_s = "Plan: Market Holiday (No Trading)."
+    elif now_ist is not None and now_ist.weekday() == 2:
+        plan_s = "Plan: Wednesday No-Trade Day (Observe Only)."
+    elif now_ist is not None and now_ist.weekday() not in ALLOWED_WEEKDAYS:
+        plan_s = "Plan: Weekend (No Trading)."
+    elif isinstance(cpr_blueprint, dict) and isinstance(cpr_blueprint.get("daily"), dict):
+        d = cpr_blueprint["daily"]
+        bc_v = _safe_float(d.get("bc"))
+        tc_v = _safe_float(d.get("tc"))
+        if bc_v is not None and tc_v is not None:
+            plan_s = f"Plan: Watch 11:00–12:59 window. Skip inside {bc_v:,.0f}–{tc_v:,.0f}."
+        else:
+            plan_s = "Plan: Watch 11:00–12:59 window. Skip inside CPR."
+    else:
+        plan_s = "Plan: Watch 11:00–12:59 window. Skip inside CPR."
 
     lines = [
-        "🌤 <b>10:55 AM OPTION CHAIN WEATHER CARD</b>",
-        f"Regime: <b>{weather['regime']}</b>",
-    ]
-    if weather.get("reasons"):
-        lines.append(f"Reason(s): {html.escape('; '.join(str(r) for r in weather['reasons']))}")
-    lines.extend([
-        f"Spot: <code>{spot_s}</code> | Expiry: <code>{html.escape(str(expiry_label))}</code>",
-        f"Res Wall (CE OI): {_fmt_wall(weather.get('res_wall'))}",
-        f"Sup Wall (PE OI): {_fmt_wall(weather.get('sup_wall'))}",
-        f"Wall Room: <b>{room_s}</b> | PCR: <b>{pcr_s}</b> | VIX: {vix_s}",
-        f"ATM Straddle: {straddle_s}",
-        _fmt_atm_greeks("ATM CE", weather.get("atm_ce", {})),
-        _fmt_atm_greeks("ATM PE", weather.get("atm_pe", {})),
-        "<i>Read-only pre-window context — does NOT block Test-B.</i>",
+        "🌤 <b>10:55 PRE-WINDOW BRIEF (NIFTY)</b>",
+        f"Verdict: <b>{weather['regime']}</b> — {reason_s}",
+        f"Spot: <code>{spot_s}</code> | VIX: {vix_s}",
+        f"Walls: Support {pe_wall_s} | Resistance {ce_wall_s} ({room_s})",
+        f"PCR: <b>{pcr_s}</b> | Expected Range: {range_s}",
+        plan_s,
         "<i>Not covered: Breaking news, RBI/Fed, FII/DII, NSE breadth.</i>",
-    ])
+    ]
     return "\n".join(lines)
 
 
@@ -1372,7 +1476,7 @@ def maybe_send_cpr_blueprint(fyers, state: dict, now_ist: datetime) -> bool:
         state["cpr_blueprints"] = blueprints
         state["last_cpr_date"] = today_str
         save_bot_state(state)
-        header = f"🌅 <b>{CPR_BLUEPRINT_HOUR:02d}:{CPR_BLUEPRINT_MINUTE:02d} IST CPR BLUEPRINT ({today_str})</b>"
+        header = f"🌅 <b>{CPR_BLUEPRINT_HOUR:02d}:{CPR_BLUEPRINT_MINUTE:02d} MORNING CPR PLAN ({now_ist.strftime('%d %b %Y')})</b>"
         send_telegram(f"{header}\n\n" + "\n\n".join(cards))
         logging.info(f"CPR Blueprint sent and cached for {sorted(blueprints.keys())}")
         return True
@@ -1421,7 +1525,8 @@ def maybe_send_weather_card(fyers, state: dict, now_ist: datetime) -> bool:
         max_theta_pct_day=MAX_THETA_PCT_DAY,
         iv_crush_vix_chp=WEATHER_IV_CRUSH_VIX_CHP,
     )
-    card_html = format_weather_card(weather, expiry_label)
+    nifty_bp = (state.get("cpr_blueprints") or {}).get(SPOT_SYMBOL)
+    card_html = format_weather_card(weather, expiry_label, cpr_blueprint=nifty_bp, now_ist=now_ist)
     send_telegram(card_html)
     state["last_weather_date"] = today_str
     state["last_weather_regime"] = weather["regime"]
@@ -1448,28 +1553,212 @@ def _format_cpr_context_line(cpr_status: str, cpr_reasons: list[str], cpr_metric
     return line
 
 
-def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime) -> tuple[str | None, tuple | None, tuple | None]:
-    """Formats and sends an All-Signal Trade Setup Journal card to Telegram (read-only)."""
+def compute_effective_option_sl(
+    opt_ltp: float,
+    spot_entry: float,
+    spot_sl: float,
+    max_loss_rs: float = MAX_LOSS_RUPEES,
+    qty: int = ORDER_QTY,
+    delta_approx: float = 0.50,
+) -> tuple[float, float, float]:
+    """Returns (effective_opt_sl, hardcap_sl, est_spot_opt_sl) using strictest max()."""
+    hard_cap_per_pt = max_loss_rs / qty
+    hardcap_sl = round(max(0.05, float(opt_ltp) - hard_cap_per_pt), 2)
+    est_spot_opt_sl = round(
+        max(0.05, float(opt_ltp) - (abs(float(spot_entry) - float(spot_sl)) * delta_approx)), 2
+    )
+    effective_opt_sl = max(hardcap_sl, est_spot_opt_sl)
+    return effective_opt_sl, hardcap_sl, est_spot_opt_sl
+
+
+def _format_short_strike(opt_symbol: str | None) -> str:
+    if not opt_symbol:
+        return "N/A"
+    m = re.match(r"^(?:NSE:)?NIFTY(?:[0-9]{2}(?:[A-Z]{3}|[A-Z0-9][0-9]{2}))(\d+)(CE|PE)$", str(opt_symbol))
+    if m:
+        return f"{m.group(1)} {m.group(2)}"
+    m2 = re.search(r"(\d{4,6})(CE|PE)$", str(opt_symbol))
+    if m2:
+        return f"{m2.group(1)} {m2.group(2)}"
+    return str(opt_symbol)
+
+
+def _format_sync_tag(sym: str, side: str, other_index_bias: str | None) -> str:
+    other_name = "SENSEX" if sym == SPOT_SYMBOL else "NIFTY"
+    bias = (other_index_bias or "MIXED").upper()
+    if bias == "INSIDE_CPR":
+        return f"{other_name} INSIDE CPR ⚠️"
+    if (side == "CE" and bias == "BULL") or (side == "PE" and bias == "BEAR"):
+        return f"{other_name} {bias} ✅"
+    if (side == "CE" and bias == "BEAR") or (side == "PE" and bias == "BULL"):
+        return f"{other_name} {bias} ⚠️"
+    return f"{other_name} MIXED"
+
+
+def _summarize_health_note(
+    oc_status: str | None,
+    greek_status: str | None,
+    h_reasons: list[str] | None,
+    extra_notes: list[str] | None = None,
+) -> str:
+    parts: list[str] = []
+    if extra_notes:
+        parts.extend(str(n) for n in extra_notes if n)
+    if oc_status == "HEALTHY" and greek_status == "HEALTHY":
+        parts.append("Option liquidity and Greeks look healthy")
+    elif h_reasons:
+        seen: set[str] = set()
+        for raw_r in h_reasons:
+            r = str(raw_r)
+            if "OI Wall" in r:
+                short = "Heavy opposing OI wall nearby"
+            elif "Wide spread" in r:
+                short = "Wide bid-ask spread"
+            elif "Spread unavailable" in r:
+                short = "Bid-ask spread unavailable"
+            elif "IV crush" in r:
+                short = "India VIX dropping sharply (IV crush risk)"
+            elif "Delta" in r and "Theta" not in r:
+                short = "Option delta outside 0.45-0.65"
+            elif "Theta" in r:
+                short = "High daily time-decay (theta)"
+            else:
+                short = r
+            if short not in seen:
+                seen.add(short)
+                parts.append(short)
+    if not parts:
+        return "Check CPR zone and option price before entry."
+    return "; ".join(parts)
+
+
+def _is_fomo_locked(state: dict, sym: str, side: str) -> bool:
+    if not FOMO_LOCK_ENABLED:
+        return False
+    fomo = (state.get("fomo_state") or {}).get(sym) or {}
+    return bool(fomo.get("bull_done") if side == "CE" else fomo.get("bear_done"))
+
+
+def update_fomo_state_from_bars(
+    sym: str,
+    df_sym: pd.DataFrame | None,
+    blueprint: dict | None,
+    state: dict,
+    today_date,
+) -> list[str]:
+    """
+    Updates fomo_state[sym] from today's completed 15m bars:
+      - session high >= R1 (and > TC) -> bull_done = True
+      - session low <= S1 (and < BC) -> bear_done = True
+    Returns one-time 3-line Telegram alerts when newly flipped and FOMO_LOCK_ENABLED=True.
+    """
+    if df_sym is None or df_sym.empty or not isinstance(blueprint, dict) or not isinstance(blueprint.get("daily"), dict):
+        return []
+    today_bars = df_sym[df_sym["dt"].dt.date == today_date]
+    if today_bars.empty:
+        return []
+
+    daily = blueprint["daily"]
+    r1 = _safe_float(daily.get("r1"))
+    s1 = _safe_float(daily.get("s1"))
+    tc = _safe_float(daily.get("tc"))
+    bc = _safe_float(daily.get("bc"))
+    if r1 is None or s1 is None or tc is None or bc is None:
+        return []
+
+    session_high = float(today_bars["high"].max())
+    session_low = float(today_bars["low"].min())
+
+    fomo_map = state.setdefault("fomo_state", {})
+    fomo = fomo_map.setdefault(
+        sym,
+        {"bull_done": False, "bear_done": False, "bull_alerted": False, "bear_alerted": False},
+    )
+
+    if session_high >= r1 and session_high > tc:
+        fomo["bull_done"] = True
+    if session_low <= s1 and session_low < bc:
+        fomo["bear_done"] = True
+
+    alerts: list[str] = []
+    if FOMO_LOCK_ENABLED:
+        idx_name = cpr_scanner.format_index_name(sym)
+        if fomo["bull_done"] and not fomo["bull_alerted"]:
+            fomo["bull_alerted"] = True
+            alerts.append(
+                f"🚫 <b>FOMO LOCK ON — {idx_name} BULL MOVE DONE</b>\n"
+                f"Spot hit R1 ({r1:,.0f}). Primary move is over.\n"
+                f"Action: Do NOT chase new CE in consolidation. Close app / Kill Switch."
+            )
+        if fomo["bear_done"] and not fomo["bear_alerted"]:
+            fomo["bear_alerted"] = True
+            alerts.append(
+                f"🚫 <b>FOMO LOCK ON — {idx_name} BEAR MOVE DONE</b>\n"
+                f"Spot hit S1 ({s1:,.0f}). Primary move is over.\n"
+                f"Action: Do NOT chase new PE in consolidation. Close app / Kill Switch."
+            )
+    return alerts
+
+
+def format_fomo_ignored_alert(symbol: str, side: str, bar_dt: datetime) -> str:
+    idx_name = cpr_scanner.format_index_name(symbol)
+    lvl_lbl = "R1" if side == "CE" else "S1"
+    return (
+        f"🚫 <b>{idx_name} — {side} IGNORED</b> ({bar_dt.strftime('%H:%M')} IST)\n"
+        f"FOMO Lock Active: Primary {lvl_lbl} move already done. Avoid chasing consolidation."
+    )
+
+
+def format_trend_continuing_alert(
+    symbol: str,
+    side: str,
+    bar_dt: datetime,
+    spot_entry: float,
+    blueprint: dict | None,
+    sync_tag: str,
+    opt_symbol: str | None = None,
+    opt_ltp: float | None = None,
+) -> str:
+    idx_name = cpr_scanner.format_index_name(symbol)
+    if isinstance(blueprint, dict) and isinstance(blueprint.get("daily"), dict):
+        lvl_lbl = "R1" if side == "CE" else "S1"
+        lvl_key = "r1" if side == "CE" else "s1"
+        lvl_val = _safe_float(blueprint["daily"].get(lvl_key))
+        target_s = f"{lvl_val:,.0f} {lvl_lbl}" if lvl_val is not None else "N/A"
+    else:
+        target_s = "N/A"
+
+    if symbol == SPOT_SYMBOL:
+        opt_s = (
+            f"{_format_short_strike(opt_symbol)} @ ₹{opt_ltp:.2f}"
+            if (opt_symbol and opt_ltp is not None)
+            else "Option N/A"
+        )
+        line2 = f"Spot: {spot_entry:,.0f} (Target: {target_s}) | {html.escape(opt_s)} | Sync: {html.escape(sync_tag)}"
+    else:
+        line2 = f"Spot: {spot_entry:,.0f} (Target: {target_s}) | Sync: {html.escape(sync_tag)}"
+
+    return (
+        f"🔄 <b>{idx_name} — {side} TREND CONTINUING</b> ({bar_dt.strftime('%H:%M')} IST)\n"
+        f"{line2}"
+    )
+
+
+def send_journal_card(
+    fyers,
+    bar_ev: dict,
+    state: dict,
+    now_ist: datetime,
+    other_index_bias: str = "MIXED",
+    fomo_locked: bool | None = None,
+) -> tuple[str | None, tuple | None, tuple | None]:
+    """Formats and sends an All-Signal Trade Setup alert for NIFTY 50 (read-only) and logs Shadow Mode CSV."""
     side = bar_ev["raw_signal"]
     bar_dt = bar_ev["bar_dt"]
     spot_entry = float(bar_ev["spot_entry"])
     spot_sl = float(bar_ev["spot_sl"])
     spot_tp = float(bar_ev["spot_tp"])
     atr = float(bar_ev["atr"])
-    rsi5 = float(bar_ev["rsi5"])
-
-    if bar_dt.weekday() == 2:
-        status_tag = "📝 JOURNAL ONLY (Wednesday)"
-    elif bar_dt.weekday() not in ALLOWED_WEEKDAYS:
-        status_tag = f"📝 JOURNAL ONLY ({bar_dt.strftime('%A')})"
-    elif bar_dt.hour not in ALLOWED_HOURS:
-        status_tag = f"📝 JOURNAL ONLY (Hour {bar_dt.hour:02d})"
-    elif state.get("daily_locked"):
-        status_tag = "📝 JOURNAL ONLY (Daily Kill-Switch Active)"
-    elif state.get("active_trade") is not None:
-        status_tag = "📝 JOURNAL ONLY (Trade Already Open)"
-    else:
-        status_tag = "✅ IN-SLOT (Test-B)"
 
     opt_symbol, opt_ltp, in_budget, expiry_epoch = None, None, True, ""
     try:
@@ -1478,28 +1767,25 @@ def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime) -> tu
         logging.warning(f"Journal option lookup failed for {side}: {exc}")
 
     cpr_result = None
-    cpr_block = ""
     cpr_status, cpr_width_label, cpr_relation, cpr_obstacle_pts = "", "", "", None
     nifty_bp = (state.get("cpr_blueprints") or {}).get(SPOT_SYMBOL)
     if CPR_SCANNER_ENABLED and nifty_bp:
         cpr_result = cpr_scanner.evaluate_cpr_context(
             spot_entry, side, atr, nifty_bp, min_obstacle_atr=CPR_MIN_OBSTACLE_ATR
         )
-        cpr_status, cpr_reasons, cpr_metrics = cpr_result
+        cpr_status, _, cpr_metrics = cpr_result
         cpr_width_label = str(cpr_metrics.get("width_label", ""))
         cpr_relation = str(cpr_metrics.get("relation", ""))
         cpr_obstacle_pts = cpr_metrics.get("nearest_obstacle_pts")
-        cpr_block = _format_cpr_context_line(cpr_status, cpr_reasons, cpr_metrics)
         logging.info(
             f"[CPRGate] {SPOT_SYMBOL} {side} | Status={cpr_status} | Width={cpr_width_label} | Rel={cpr_relation} | Obs={cpr_obstacle_pts}"
         )
 
     health_result = None
-    health_block = ""
+    oc_status, greek_status, h_reasons = None, None, []
     if HEALTH_GATE_ENABLED and opt_symbol:
         health_result = evaluate_buyer_health(fyers, opt_symbol, side, spot_entry, atr, expiry_epoch)
         oc_status, greek_status, h_reasons, h_metrics = health_result
-        health_block = _format_health_block(oc_status, greek_status, h_reasons, h_metrics)
         logging.info(
             f"[BuyerHealth] {opt_symbol} | OC={oc_status} | Greeks={greek_status} | Reasons={h_reasons}"
         )
@@ -1518,47 +1804,290 @@ def send_journal_card(fyers, bar_ev: dict, state: dict, now_ist: datetime) -> tu
             cpr_obstacle_pts=cpr_obstacle_pts,
         )
 
-    spot_sl_diff = spot_sl - spot_entry
-    spot_tp_diff = spot_tp - spot_entry
+    is_locked = _is_fomo_locked(state, SPOT_SYMBOL, side) if fomo_locked is None else (FOMO_LOCK_ENABLED and bool(fomo_locked))
+    sync_tag = _format_sync_tag(SPOT_SYMBOL, side, other_index_bias)
+    dirs_map = state.setdefault("alerted_dirs_by_symbol", {})
+    sym_dirs = dirs_map.setdefault(SPOT_SYMBOL, {"CE": False, "PE": False})
 
+    if is_locked:
+        msg = format_fomo_ignored_alert(SPOT_SYMBOL, side, bar_dt)
+        logging.info(f"Journal FOMO Ignored Sent: {SPOT_SYMBOL} {side} @ {bar_dt.strftime('%H:%M')}")
+        send_telegram(msg)
+        return opt_symbol, health_result, cpr_result
+
+    if sym_dirs.get(side):
+        msg = format_trend_continuing_alert(
+            SPOT_SYMBOL,
+            side,
+            bar_dt,
+            spot_entry,
+            nifty_bp,
+            sync_tag,
+            opt_symbol=opt_symbol,
+            opt_ltp=opt_ltp,
+        )
+        logging.info(
+            f"Journal Trend Continuing Sent: {SPOT_SYMBOL} {side} | {opt_symbol or 'N/A'} @ ₹{opt_ltp if opt_ltp is not None else 0:.2f}"
+        )
+        send_telegram(msg)
+        return opt_symbol, health_result, cpr_result
+
+    sym_dirs[side] = True
+    verdict = cpr_scanner.evaluate_combined_verdict(
+        spot_ltp=spot_entry,
+        side=side,
+        atr14=atr,
+        blueprint=nifty_bp,
+        other_index_bias=other_index_bias,
+        fomo_locked=is_locked,
+        min_obstacle_atr=CPR_MIN_OBSTACLE_ATR,
+        max_chase_atr=CPR_MAX_CHASE_ATR,
+        in_test_b_slot=bool(bar_ev.get("in_time_slot", True)),
+    )
+
+    extra_notes: list[str] = []
+    if state.get("daily_locked"):
+        extra_notes.append("Observe only (Daily Kill-Switch active)")
+    elif state.get("active_trade") is not None:
+        extra_notes.append("Observe only (NIFTY trade already open)")
+    if opt_symbol and opt_ltp is not None and not in_budget:
+        extra_notes.append(f"Strike outside ₹{MIN_OPTION_PREMIUM:.0f}-₹{MAX_OPTION_PREMIUM:.0f} budget")
+    note_text = _summarize_health_note(oc_status, greek_status, h_reasons, extra_notes=extra_notes)
+
+    icon = "🟢" if side == "CE" else "🔴"
+    lines = [
+        f"{icon} <b>NIFTY 50 — BUY {side} ({bar_dt.strftime('%H:%M')} IST)</b>",
+        f"Verdict: {html.escape(verdict)}",
+        f"Sync: {html.escape(sync_tag)}",
+    ]
     if opt_symbol and opt_ltp is not None:
-        hard_cap_per_pt = MAX_LOSS_RUPEES / ORDER_QTY
-        hard_cap_sl = max(0.05, opt_ltp - hard_cap_per_pt)
-        est_opt_sl = max(0.05, opt_ltp - (abs(spot_entry - spot_sl) * 0.50))
+        effective_opt_sl, _, _ = compute_effective_option_sl(opt_ltp, spot_entry, spot_sl)
         est_opt_tp = opt_ltp + (abs(spot_tp - spot_entry) * 0.50)
-        est_profit = (est_opt_tp - opt_ltp) * ORDER_QTY
-        strike_lbl = opt_symbol if in_budget else f"{opt_symbol} (Out of ₹{MIN_OPTION_PREMIUM:.0f}-₹{MAX_OPTION_PREMIUM:.0f} budget)"
-
-        opt_block = (
-            f"🎯 Strike: <code>{strike_lbl}</code>\n"
-            f"📦 Qty: {ORDER_QTY} ({LOTS} Lot)\n"
-            f"💰 Option Entry (LTP): ₹{opt_ltp:.2f}\n\n"
-            f"🛑 Option HardCap SL (-₹{MAX_LOSS_RUPEES:,.0f}): ₹{hard_cap_sl:.2f} (-₹{hard_cap_per_pt:.2f}/pt)\n"
-            f"📉 Est. Option SL (Spot SL): ₹{est_opt_sl:.2f}\n"
-            f"📈 Est. Option Target (Spot TP): ₹{est_opt_tp:.2f} (+₹{est_profit:,.0f} est.)\n\n"
+        lines.append(f"Strike: <code>{html.escape(str(opt_symbol))}</code> | Qty: {ORDER_QTY} ({LOTS} Lot)")
+        lines.append(
+            f"Entry: ₹{opt_ltp:.2f} | Hard SL: ₹{effective_opt_sl:.2f} | Target: ₹{est_opt_tp:.2f}"
         )
     else:
-        opt_block = (
-            f"🎯 Strike: Unavailable (Option Chain error)\n"
-            f"📦 Qty: {ORDER_QTY} ({LOTS} Lot)\n\n"
-        )
+        lines.append(f"Strike: Unavailable | Qty: {ORDER_QTY} ({LOTS} Lot)")
 
-    msg = (
-        f"📝 <b>TRADE SETUP JOURNAL | BUY {side}</b>\n"
-        f"Status: {status_tag}\n"
-        f"Time: <code>{bar_dt.strftime('%Y-%m-%d %H:%M IST')}</code>\n\n"
-        f"{opt_block}"
-        f"📊 Spot Entry: {spot_entry:,.1f} | ATR: {atr:.1f} | RSI5: {rsi5:.1f}\n"
-        f"🔴 Spot SL: {spot_sl:,.1f} ({spot_sl_diff:+.1f} pt)\n"
-        f"🟢 Spot TP: {spot_tp:,.1f} ({spot_tp_diff:+.1f} pt)"
-        f"{health_block}"
-        f"{cpr_block}"
-    )
+    lines.append(f"Spot Entry: {spot_entry:,.0f} | SL: {spot_sl:,.0f} | TP: {spot_tp:,.0f}")
+    if isinstance(nifty_bp, dict) and isinstance(nifty_bp.get("daily"), dict):
+        d = nifty_bp["daily"]
+        t_lbl = "R1" if side == "CE" else "S1"
+        t_val = float(d["r1"] if side == "CE" else d["s1"])
+        lines.append(f"CPR Zone: {float(d['bc']):,.0f}–{float(d['tc']):,.0f} | Target: {t_val:,.0f} ({t_lbl})")
+    lines.append(f"Note: {html.escape(note_text)}")
+
+    msg = "\n".join(lines)
     logging.info(
-        f"Journal Card Sent: BUY {side} | {opt_symbol or 'N/A'} @ ₹{opt_ltp if opt_ltp is not None else 0:.2f} | {status_tag}"
+        f"Journal Fresh Card Sent: BUY {side} | {opt_symbol or 'N/A'} @ ₹{opt_ltp if opt_ltp is not None else 0:.2f} | {verdict}"
     )
     send_telegram(msg)
     return opt_symbol, health_result, cpr_result
+
+
+def send_spot_alert_card(
+    symbol: str,
+    bar_ev: dict,
+    state: dict,
+    other_index_bias: str = "MIXED",
+    fomo_locked: bool | None = None,
+) -> None:
+    """
+    Strictly read-only spot decision alert for non-traded index symbols (e.g. BSE:SENSEX-INDEX).
+    NEVER places orders or calls optionchain/depth.
+    """
+    side = bar_ev["raw_signal"]
+    bar_dt = bar_ev["bar_dt"]
+    spot_entry = float(bar_ev["spot_entry"])
+    spot_sl = float(bar_ev["spot_sl"])
+    spot_tp = float(bar_ev["spot_tp"])
+    atr = float(bar_ev["atr"])
+    bp = (state.get("cpr_blueprints") or {}).get(symbol)
+
+    is_locked = _is_fomo_locked(state, symbol, side) if fomo_locked is None else (FOMO_LOCK_ENABLED and bool(fomo_locked))
+    sync_tag = _format_sync_tag(symbol, side, other_index_bias)
+    dirs_map = state.setdefault("alerted_dirs_by_symbol", {})
+    sym_dirs = dirs_map.setdefault(symbol, {"CE": False, "PE": False})
+
+    if is_locked:
+        msg = format_fomo_ignored_alert(symbol, side, bar_dt)
+        logging.info(f"Spot FOMO Ignored Sent: {symbol} {side} @ {bar_dt.strftime('%H:%M')}")
+        send_telegram(msg)
+        return
+
+    if sym_dirs.get(side):
+        msg = format_trend_continuing_alert(symbol, side, bar_dt, spot_entry, bp, sync_tag)
+        logging.info(f"Spot Trend Continuing Sent: {symbol} {side} @ {bar_dt.strftime('%H:%M')}")
+        send_telegram(msg)
+        return
+
+    sym_dirs[side] = True
+    verdict = cpr_scanner.evaluate_combined_verdict(
+        spot_ltp=spot_entry,
+        side=side,
+        atr14=atr,
+        blueprint=bp,
+        other_index_bias=other_index_bias,
+        fomo_locked=is_locked,
+        min_obstacle_atr=CPR_MIN_OBSTACLE_ATR,
+        max_chase_atr=CPR_MAX_CHASE_ATR,
+        in_test_b_slot=bool(bar_ev.get("in_time_slot", True)),
+    )
+
+    icon = "🟢" if side == "CE" else "🔴"
+    idx_name = cpr_scanner.format_index_name(symbol)
+    lines = [
+        f"{icon} <b>{idx_name} — {side} SETUP ({bar_dt.strftime('%H:%M')} IST) [READ-ONLY]</b>",
+        f"Verdict: {html.escape(verdict)}",
+        f"Sync: {html.escape(sync_tag)}",
+        f"Spot Entry: {spot_entry:,.0f} | SL: {spot_sl:,.0f} | TP: {spot_tp:,.0f}",
+    ]
+    if isinstance(bp, dict) and isinstance(bp.get("daily"), dict):
+        d = bp["daily"]
+        t_lbl = "R1" if side == "CE" else "S1"
+        t_val = float(d["r1"] if side == "CE" else d["s1"])
+        lines.append(f"CPR Zone: {float(d['bc']):,.0f}–{float(d['tc']):,.0f} | Target: {t_val:,.0f} ({t_lbl})")
+    lines.append("Note: Read-only spot alert (no SENSEX orders or option chain).")
+
+    msg = "\n".join(lines)
+    logging.info(f"Spot Fresh Card Sent: {symbol} {side} @ {bar_dt.strftime('%H:%M')} | {verdict}")
+    send_telegram(msg)
+
+
+def _get_other_index_bias(sym: str, biases: dict[str, str]) -> str:
+    if sym == SPOT_SYMBOL and "BSE:SENSEX-INDEX" in biases:
+        return biases["BSE:SENSEX-INDEX"]
+    if sym == "BSE:SENSEX-INDEX" and SPOT_SYMBOL in biases:
+        return biases[SPOT_SYMBOL]
+    for other_sym, other_bias in biases.items():
+        if other_sym != sym:
+            return other_bias
+    return "MIXED"
+
+
+def process_dual_index_alerts(
+    fyers,
+    nifty_df: pd.DataFrame,
+    state: dict,
+    now_ist: datetime,
+    prefetched_dfs: dict[str, pd.DataFrame] | None = None,
+) -> tuple[str | None, tuple | None, tuple | None]:
+    """
+    Processes completed 15m bars for ALERT_SCAN_SYMBOLS:
+      1. Reuses nifty_df; fetches 15m history once per bar for non-NIFTY read-only symbols (e.g. SENSEX).
+      2. Updates fomo_state[sym] from today's completed 15m bars and sends one-time FOMO LOCK alerts.
+      3. Computes cross-index biases via cpr_scanner.get_index_bias().
+      4. Evaluates evaluate_bar() and dispatches NIFTY 50 + read-only SENSEX Telegram alerts.
+    Returns (journal_opt_sym, journal_health, journal_cpr) for NIFTY 50 reuse in need_exec.
+    """
+    today_date = now_ist.date()
+    blueprints = state.get("cpr_blueprints") or {}
+    last_bars = state.setdefault("last_alert_bar_by_symbol", {})
+
+    raw_frames: dict[str, pd.DataFrame] = {}
+    ind_frames: dict[str, pd.DataFrame] = {}
+    biases: dict[str, str] = {}
+
+    if SPOT_SYMBOL in ALERT_SCAN_SYMBOLS and nifty_df is not None and not nifty_df.empty:
+        if nifty_df.iloc[-1]["dt"].date() == today_date:
+            raw_frames[SPOT_SYMBOL] = nifty_df
+            ind_frames[SPOT_SYMBOL] = prepare_indicators(nifty_df)
+            biases[SPOT_SYMBOL] = cpr_scanner.get_index_bias(ind_frames[SPOT_SYMBOL], blueprints.get(SPOT_SYMBOL))
+
+    for sym in ALERT_SCAN_SYMBOLS:
+        if sym == SPOT_SYMBOL:
+            continue
+        sym_df = None
+        if prefetched_dfs and sym in prefetched_dfs:
+            sym_df = prefetched_dfs[sym]
+        else:
+            time.sleep(0.35)
+            try:
+                sym_df = fetch_completed_15m_candles(fyers, symbol=sym)
+            except Exception as exc:
+                if is_daily_limit_error(exc):
+                    raise
+                logging.warning(f"15m candle fetch failed for {sym}: {exc}")
+                continue
+        if sym_df is not None and not sym_df.empty and sym_df.iloc[-1]["dt"].date() == today_date:
+            raw_frames[sym] = sym_df
+            ind_frames[sym] = prepare_indicators(sym_df)
+            biases[sym] = cpr_scanner.get_index_bias(ind_frames[sym], blueprints.get(sym))
+
+    # Update FOMO lock state and send one-time FOMO LOCK ON alerts
+    fomo_changed = False
+    for sym, sym_df in raw_frames.items():
+        prev_fomo = dict((state.get("fomo_state") or {}).get(sym) or {})
+        fomo_alerts = update_fomo_state_from_bars(sym, sym_df, blueprints.get(sym), state, today_date)
+        curr_fomo = (state.get("fomo_state") or {}).get(sym) or {}
+        if curr_fomo != prev_fomo:
+            fomo_changed = True
+        for f_alert in fomo_alerts:
+            send_telegram(f_alert)
+    if fomo_changed:
+        save_bot_state(state)
+
+    journal_opt_sym, journal_health, journal_cpr = None, None, None
+    for sym in ALERT_SCAN_SYMBOLS:
+        ind_df = ind_frames.get(sym)
+        if ind_df is None or ind_df.empty:
+            continue
+        sym_bar_dt = ind_df.iloc[-1]["dt"]
+        sym_bar_iso = sym_bar_dt.isoformat()
+
+        if sym == SPOT_SYMBOL:
+            already_done = (last_bars.get(sym) == sym_bar_iso) and (state.get("last_journal_bar") == sym_bar_iso)
+            if already_done:
+                continue
+            bar_ev = evaluate_bar(ind_df, len(ind_df) - 1)
+            raw_lbl = bar_ev["raw_signal"] or "NONE"
+            status_note = bar_ev["slot_reason"] if bar_ev["raw_signal"] else f"Failed={bar_ev['failed_checks']}"
+            logging.info(
+                f"Checked 15m Bar {sym_bar_dt.strftime('%H:%M')} | "
+                f"Close={bar_ev['spot_entry']:.1f} | EMA5={bar_ev['ema5']:.1f} | "
+                f"EMA15={bar_ev['ema15']:.1f} | RSI5={bar_ev['rsi5']:.1f} | "
+                f"VWAP={bar_ev['vwap']:.1f} | RawSignal={raw_lbl} ({status_note})"
+            )
+            if bar_ev["raw_signal"] in ("CE", "PE"):
+                other_bias = _get_other_index_bias(sym, biases)
+                fomo_locked = _is_fomo_locked(state, sym, bar_ev["raw_signal"])
+                journal_opt_sym, journal_health, journal_cpr = send_journal_card(
+                    fyers,
+                    bar_ev,
+                    state,
+                    now_ist,
+                    other_index_bias=other_bias,
+                    fomo_locked=fomo_locked,
+                )
+            last_bars[sym] = sym_bar_iso
+            state["last_journal_bar"] = sym_bar_iso
+            save_bot_state(state)
+        else:
+            if last_bars.get(sym) == sym_bar_iso:
+                continue
+            bar_ev = evaluate_bar(ind_df, len(ind_df) - 1)
+            raw_lbl = bar_ev["raw_signal"] or "NONE"
+            idx_name = cpr_scanner.format_index_name(sym)
+            logging.info(
+                f"Checked 15m Bar [{idx_name}] {sym_bar_dt.strftime('%H:%M')} | "
+                f"Close={bar_ev['spot_entry']:.1f} | EMA5={bar_ev['ema5']:.1f} | "
+                f"EMA15={bar_ev['ema15']:.1f} | RSI5={bar_ev['rsi5']:.1f} | RawSignal={raw_lbl}"
+            )
+            if bar_ev["raw_signal"] in ("CE", "PE"):
+                other_bias = _get_other_index_bias(sym, biases)
+                fomo_locked = _is_fomo_locked(state, sym, bar_ev["raw_signal"])
+                send_spot_alert_card(
+                    sym,
+                    bar_ev,
+                    state,
+                    other_index_bias=other_bias,
+                    fomo_locked=fomo_locked,
+                )
+            last_bars[sym] = sym_bar_iso
+            save_bot_state(state)
+
+    return journal_opt_sym, journal_health, journal_cpr
 
 
 # =====================================================================
@@ -2168,19 +2697,7 @@ def run_bot():
             today_str = now.strftime("%Y-%m-%d")
 
             if today_str != state["date"]:
-                state = {
-                    "date": today_str,
-                    "active_trade": None,
-                    "daily_locked": False,
-                    "last_checked_bar": None,
-                    "last_journal_bar": None,
-                    "last_cpr_date": None,
-                    "last_cpr_attempt_date": None,
-                    "cpr_blueprints": {},
-                    "last_weather_date": None,
-                    "last_weather_regime": None,
-                    "daily_quota_alert_date": None,
-                }
+                state = _default_bot_state(today_str)
                 last_polled_bar_slot = None
                 save_bot_state(state)
                 logging.info(f"New trading day detected: {today_str}")
@@ -2360,31 +2877,34 @@ def run_bot():
                     latest_bar_iso = latest_bar_dt.isoformat()
 
                     if latest_bar_dt.date() == now.date():
-                        need_journal = in_journal_window and (state.get("last_journal_bar") != latest_bar_iso)
+                        last_bars = state.setdefault("last_alert_bar_by_symbol", {})
+                        need_journal = in_journal_window and (
+                            (SPOT_SYMBOL in ALERT_SCAN_SYMBOLS and state.get("last_journal_bar") != latest_bar_iso)
+                            or any(last_bars.get(sym) != latest_bar_iso for sym in ALERT_SCAN_SYMBOLS)
+                        )
                         need_exec = in_exec_window and (state.get("last_checked_bar") != latest_bar_iso)
 
                         if need_journal or need_exec:
-                            signal, bar_ev = evaluate_signal(df)
-                            if bar_ev:
-                                raw_lbl = bar_ev["raw_signal"] or "NONE"
-                                status_note = bar_ev["slot_reason"] if bar_ev["raw_signal"] else f"Failed={bar_ev['failed_checks']}"
-                                logging.info(
-                                    f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | "
-                                    f"Close={bar_ev['spot_entry']:.1f} | EMA5={bar_ev['ema5']:.1f} | "
-                                    f"EMA15={bar_ev['ema15']:.1f} | RSI5={bar_ev['rsi5']:.1f} | "
-                                    f"VWAP={bar_ev['vwap']:.1f} | RawSignal={raw_lbl} ({status_note})"
-                                )
-                            else:
-                                logging.info(f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | Signal: NONE (Warmup)")
-
                             journal_opt_sym, journal_health, journal_cpr = None, None, None
                             if need_journal:
-                                if bar_ev and bar_ev["raw_signal"] in ("CE", "PE"):
-                                    journal_opt_sym, journal_health, journal_cpr = send_journal_card(fyers, bar_ev, state, now)
-                                state["last_journal_bar"] = latest_bar_iso
-                                save_bot_state(state)
+                                journal_opt_sym, journal_health, journal_cpr = process_dual_index_alerts(
+                                    fyers, df, state, now
+                                )
 
                             if need_exec:
+                                signal, bar_ev = evaluate_signal(df)
+                                if not need_journal:
+                                    if bar_ev:
+                                        raw_lbl = bar_ev["raw_signal"] or "NONE"
+                                        status_note = bar_ev["slot_reason"] if bar_ev["raw_signal"] else f"Failed={bar_ev['failed_checks']}"
+                                        logging.info(
+                                            f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | "
+                                            f"Close={bar_ev['spot_entry']:.1f} | EMA5={bar_ev['ema5']:.1f} | "
+                                            f"EMA15={bar_ev['ema15']:.1f} | RSI5={bar_ev['rsi5']:.1f} | "
+                                            f"VWAP={bar_ev['vwap']:.1f} | RawSignal={raw_lbl} ({status_note})"
+                                        )
+                                    else:
+                                        logging.info(f"Checked 15m Bar {latest_bar_dt.strftime('%H:%M')} | Signal: NONE (Warmup)")
                                 state["last_checked_bar"] = latest_bar_iso
                                 save_bot_state(state)
 

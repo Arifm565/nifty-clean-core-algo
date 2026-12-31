@@ -1,9 +1,10 @@
 """
 CPR Scanner & Pre-Market Blueprint Engine (Read-Only, Zero Order-Placement Code)
 Computes Daily/Weekly/Monthly CPR, 20-day rolling width percentile, CPR relationship,
-Virgin CPR zones, and trade-time CPR context gating for NIFTY 50 & SENSEX.
+Virgin CPR zones, deterministic cross-index bias, and trade-time CPR verdicts for NIFTY 50 & SENSEX.
 """
 
+import html
 import logging
 from datetime import date, datetime, timedelta
 
@@ -373,35 +374,175 @@ def evaluate_cpr_context(
     return "GREEN (CLEAR)", [], metrics
 
 
+def format_index_name(symbol: str) -> str:
+    """Human-readable index display name for Telegram cards."""
+    if symbol == "NSE:NIFTY50-INDEX":
+        return "NIFTY 50"
+    if symbol == "BSE:SENSEX-INDEX":
+        return "SENSEX"
+    return html.escape(str(symbol))
+
+
+def get_index_bias(df_ind: pd.DataFrame | None, blueprint: dict | None) -> str:
+    """
+    Deterministic cross-index directional bias from the latest completed 15m bar:
+      - 'INSIDE_CPR' if bc <= close <= tc
+      - 'BULL' if close > tc and ema5 > ema15 and close > eff_vwap
+      - 'BEAR' if close < bc and ema5 < ema15
+      - else 'MIXED'
+    """
+    if df_ind is None or df_ind.empty or not blueprint or "daily" not in blueprint:
+        return "MIXED"
+    daily = blueprint["daily"]
+    bc = daily.get("bc")
+    tc = daily.get("tc")
+    if bc is None or tc is None:
+        return "MIXED"
+    bc_f, tc_f = float(bc), float(tc)
+
+    row = df_ind.iloc[-1]
+    close_val = row.get("close")
+    ema5_val = row.get("ema5")
+    ema15_val = row.get("ema15")
+    vwap_val = row.get("eff_vwap")
+    if pd.isna(close_val) or pd.isna(ema5_val) or pd.isna(ema15_val):
+        return "MIXED"
+
+    close_f = float(close_val)
+    ema5_f = float(ema5_val)
+    ema15_f = float(ema15_val)
+
+    if bc_f <= close_f <= tc_f:
+        return "INSIDE_CPR"
+    if close_f > tc_f and ema5_f > ema15_f and (not pd.isna(vwap_val)) and close_f > float(vwap_val):
+        return "BULL"
+    if close_f < bc_f and ema5_f < ema15_f:
+        return "BEAR"
+    return "MIXED"
+
+
+def evaluate_combined_verdict(
+    spot_ltp: float,
+    side: str,
+    atr14: float,
+    blueprint: dict | None,
+    other_index_bias: str | None,
+    fomo_locked: bool,
+    min_obstacle_atr: float = 0.75,
+    max_chase_atr: float = 1.20,
+    in_test_b_slot: bool = True,
+) -> str:
+    """
+    Deterministic single combined verdict with strict If-Then precedence:
+      1. bc <= spot_ltp <= tc -> "⛔ SKIP — INSIDE CPR (CHOP)"
+      2. fomo_locked -> "🚫 FOMO LOCK — MOVE DONE (DO NOT CHASE)"
+      3. Chased (> max_chase_atr * atr14 beyond TC/BC) -> "🟡 CAUTION — CHASED"
+      4. WIDE CPR or nearest R1/PDH (CE) / S1/PDL (PE) < min_obstacle_atr * atr14 -> "🟡 CAUTION — TIGHT OBSTACLE / WIDE CPR"
+      5. Cross-index conflict -> "🟡 CAUTION — INDEX DIVERGENCE"
+      6. Else -> "🟢 ACTIONABLE CE" / "🔴 ACTIONABLE PE" (or "📝 OBSERVE ONLY (Wednesday / Out-of-Slot)")
+    """
+    if not blueprint or "daily" not in blueprint:
+        if fomo_locked:
+            return "🚫 FOMO LOCK — MOVE DONE (DO NOT CHASE)"
+        if (side == "CE" and other_index_bias in ("BEAR", "INSIDE_CPR")) or (
+            side == "PE" and other_index_bias in ("BULL", "INSIDE_CPR")
+        ):
+            return "🟡 CAUTION — INDEX DIVERGENCE"
+        if not in_test_b_slot:
+            return "📝 OBSERVE ONLY (Wednesday / Out-of-Slot)"
+        return "🟡 CAUTION — CPR UNAVAILABLE"
+
+    spot = float(spot_ltp)
+    atr_val = float(atr14) if atr14 is not None else 0.0
+    daily = blueprint["daily"]
+    bc = float(daily["bc"])
+    tc = float(daily["tc"])
+    width_label = blueprint.get("width_label", "NORMAL")
+
+    if bc <= spot <= tc:
+        return "⛔ SKIP — INSIDE CPR (CHOP)"
+
+    if fomo_locked:
+        return "🚫 FOMO LOCK — MOVE DONE (DO NOT CHASE)"
+
+    if atr_val > 0:
+        chase_limit = float(max_chase_atr) * atr_val
+        if (side == "CE" and (spot - tc) > chase_limit) or (side == "PE" and (bc - spot) > chase_limit):
+            return "🟡 CAUTION — CHASED"
+
+    if side == "CE":
+        obs_vals = [float(daily[k]) for k in ("r1", "pdh") if daily.get(k) is not None and float(daily[k]) > spot]
+        nearest_dist = min(val - spot for val in obs_vals) if obs_vals else None
+    else:
+        obs_vals = [float(daily[k]) for k in ("s1", "pdl") if daily.get(k) is not None and float(daily[k]) < spot]
+        nearest_dist = min(spot - val for val in obs_vals) if obs_vals else None
+
+    tight_obstacle = (
+        nearest_dist is not None and atr_val > 0 and nearest_dist < (float(min_obstacle_atr) * atr_val)
+    )
+    if width_label in ("WIDE", "FLAT_INVALID") or tight_obstacle:
+        return "🟡 CAUTION — TIGHT OBSTACLE / WIDE CPR"
+
+    if (side == "CE" and other_index_bias in ("BEAR", "INSIDE_CPR")) or (
+        side == "PE" and other_index_bias in ("BULL", "INSIDE_CPR")
+    ):
+        return "🟡 CAUTION — INDEX DIVERGENCE"
+
+    if not in_test_b_slot:
+        return "📝 OBSERVE ONLY (Wednesday / Out-of-Slot)"
+    return "🟢 ACTIONABLE CE" if side == "CE" else "🔴 ACTIONABLE PE"
+
+
 def format_cpr_blueprint_card(symbol: str, blueprint: dict) -> str:
-    """Format a concise HTML Telegram CPR Blueprint section for a single symbol."""
+    """Format a clean, uncluttered 4-line HTML Telegram Morning CPR Plan for a single index."""
     d = blueprint["daily"]
-    w = blueprint.get("weekly")
-    m = blueprint.get("monthly")
     virgins = blueprint.get("virgin_cprs") or []
 
+    idx_name = format_index_name(symbol)
     width_lbl = blueprint.get("width_label", "NORMAL")
-    width_pct_rank = blueprint.get("width_percentile", 0.0)
-    relation = blueprint.get("relation", "UNKNOWN")
+    if width_lbl == "NARROW":
+        w_tag = "⚡ NARROW"
+    elif width_lbl == "WIDE":
+        w_tag = "WIDE"
+    elif width_lbl == "NORMAL":
+        w_tag = "NORMAL"
+    elif width_lbl == "FLAT_INVALID":
+        w_tag = "INVALID"
+    else:
+        w_tag = html.escape(str(width_lbl))
 
     lines = [
-        f"<b>{symbol}</b> (from {blueprint.get('source_date', 'N/A')})",
-        f"No-Trade Chop Zone (BC–TC): <code>{d['bc']:,.2f} – {d['tc']:,.2f}</code> | P: <code>{d['pivot']:,.2f}</code>",
-        f"Width: <b>{width_lbl}</b> ({d['width']:.2f}pt, {d['width_pct']:.2f}%, p{width_pct_rank:.0f}) | Rel: <b>{relation}</b>",
-        f"PDH/PDL: {d['pdh']:,.2f} / {d['pdl']:,.2f} | PDC: {d['pdc']:,.2f}",
-        f"R1/R2: {d['r1']:,.2f} / {d['r2']:,.2f} | S1/S2: {d['s1']:,.2f} / {d['s2']:,.2f}",
+        f"📌 <b>{idx_name}</b> — {w_tag} CPR ({d['width']:.0f} pt)",
+        f"No-Trade Zone: <code>{d['bc']:,.0f} – {d['tc']:,.0f}</code>",
+        f"Bull Above: {d['tc']:,.0f} -&gt; Target: {d['r1']:,.0f} (R1)",
+        f"Bear Below: {d['bc']:,.0f} -&gt; Target: {d['s1']:,.0f} (S1)",
     ]
     if blueprint.get("stale_data"):
-        lines.insert(1, f"⚠️ <b>STALE DATA:</b> source_date {blueprint.get('source_date', 'N/A')} is {blueprint.get('source_age_days', '?')}d old")
+        lines.insert(
+            1,
+            f"⚠️ <b>STALE DATA:</b> {html.escape(str(blueprint.get('source_date', 'N/A')))} "
+            f"({blueprint.get('source_age_days', '?')}d old)",
+        )
     if width_lbl == "FLAT_INVALID":
-        lines.insert(1, "⚠️ <b>FLAT/INVALID BAR:</b> PDH &lt;= PDL — do not treat as narrow breakout")
-    if w:
-        lines.append(f"Weekly ({w['week']}): WBC {w['wbc']:,.2f} | WP {w['wp']:,.2f} | WTC {w['wtc']:,.2f} (H {w['pwh']:,.2f} / L {w['pwl']:,.2f})")
-    if m:
-        lines.append(f"Monthly ({m['month']}): MBC {m['mbc']:,.2f} | MP {m['mp']:,.2f} | MTC {m['mtc']:,.2f}")
-    if virgins:
-        v_txt = ", ".join(f"{v['active_date']}: [{v['bc']:,.0f}-{v['tc']:,.0f}]" for v in virgins[:3])
-        lines.append(f"Virgin CPRs: {v_txt}")
-    else:
-        lines.append("Virgin CPRs: None in prior 20 sessions")
+        lines.insert(1, "⚠️ <b>FLAT/INVALID BAR:</b> PDH &lt;= PDL — skip narrow breakout")
+
+    pivot_val = float(d.get("pivot") or 0.0)
+    if pivot_val > 0 and virgins:
+        near_virgins = []
+        for v in virgins:
+            v_bc = v.get("bc")
+            v_tc = v.get("tc")
+            if v_bc is None or v_tc is None:
+                continue
+            v_bc_f, v_tc_f = float(v_bc), float(v_tc)
+            band_dist = 0.0 if (v_bc_f <= pivot_val <= v_tc_f) else min(abs(pivot_val - v_bc_f), abs(pivot_val - v_tc_f))
+            if (band_dist / pivot_val) <= 0.01:
+                near_virgins.append((band_dist, v))
+        if near_virgins:
+            near_virgins.sort(key=lambda item: item[0])
+            nv = near_virgins[0][1]
+            lines.append(
+                f"Virgin CPR: <code>{float(nv['bc']):,.0f} – {float(nv['tc']):,.0f}</code> "
+                f"({html.escape(str(nv.get('active_date', '')))})"
+            )
     return "\n".join(lines)

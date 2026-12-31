@@ -126,12 +126,35 @@ class TestWeatherCard(unittest.TestCase):
         self.assertEqual((w["implied_low"], w["implied_high"]), (25230.0, 25770.0))
         self.assertEqual(w["reasons"], [])
 
-        html = bot.format_weather_card(w, "29-12-2026")
-        self.assertIn("10:55 AM OPTION CHAIN WEATHER CARD", html)
-        self.assertIn("🟢 CLEAR", html)
-        self.assertIn("29-12-2026", html)
-        self.assertIn("300 pts", html)
-        self.assertIn("Read-only pre-window context — does NOT block Test-B.", html)
+        bp_nifty = {
+            "daily": {
+                "bc": 25450.0,
+                "tc": 25480.0,
+                "pivot": 25465.0,
+                "r1": 25600.0,
+                "s1": 25350.0,
+            }
+        }
+        thu_dt = datetime.datetime(2026, 12, 31, 10, 55, tzinfo=bot.IST)
+        card = bot.format_weather_card(w, "29-12-2026", cpr_blueprint=bp_nifty, now_ist=thu_dt)
+        self.assertIn("10:55 PRE-WINDOW BRIEF (NIFTY)", card)
+        self.assertIn("Verdict: <b>🟢 CLEAR</b>", card)
+        self.assertIn("25,500 (Above CPR)", card)
+        self.assertIn("Walls: Support 25,400 | Resistance 25,700 (300 pt room)", card)
+        self.assertIn("PCR: <b>1.05</b> | Expected Range: 25,230 – 25,770", card)
+        self.assertIn("Watch 11:00–12:59 window. Skip inside 25,450–25,480.", card)
+        self.assertIn("Not covered: Breaking news, RBI/Fed, FII/DII, NSE breadth.", card)
+        # Ensure raw 8-digit OI counts and raw Greek lines (Gamma/Vega/Theta%/d) are removed
+        self.assertNotIn("OI 95,000", card)
+        self.assertNotIn("Vega", card)
+        self.assertNotIn("Θ%/d", card)
+        self.assertNotIn("Γ", card)
+        self.assertLess(len(card), 3500)
+
+        # Wednesday card shows observe-only plan
+        wed_dt = datetime.datetime(2026, 12, 30, 10, 55, tzinfo=bot.IST)
+        wed_card = bot.format_weather_card(w, "29-12-2026", cpr_blueprint=bp_nifty, now_ist=wed_dt)
+        self.assertIn("Wednesday No-Trade Day (Observe Only).", wed_card)
 
     def test_chop_trap_tight_room_and_vix_crush(self):
         w_room = bot.build_option_chain_weather(_make_chain_resp(res_strike=25550, sup_strike=25450))
